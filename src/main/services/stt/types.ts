@@ -72,8 +72,17 @@ export async function postMultipartTranscription(options: {
   }
   if (data.text) return data.text.trim()
   if (Array.isArray(data.segments)) {
+    const distinctSpeakers = new Set(
+      data.segments.map((s) => s.speaker?.trim()).filter(Boolean)
+    )
     return data.segments
-      .map((s) => s.text?.trim() ?? '')
+      .map((s) => {
+        const txt = s.text?.trim() ?? ''
+        if (!txt) return ''
+        return distinctSpeakers.size > 1 && s.speaker
+          ? `[${s.speaker}] ${txt}`
+          : txt
+      })
       .filter(Boolean)
       .join(' ')
       .trim()

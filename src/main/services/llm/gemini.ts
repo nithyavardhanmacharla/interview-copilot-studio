@@ -13,7 +13,16 @@ const clientCache = new Map<string, GoogleGenAI>()
 function getClient(apiKey: string): GoogleGenAI {
   let client = clientCache.get(apiKey)
   if (!client) {
-    client = new GoogleGenAI({ apiKey })
+    // Disable SDK-level multi-attempt exponential backoff (default 5 attempts up to 60s)
+    // so failover.ts can switch immediately on transient 429/503/high-demand responses.
+    client = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        retryOptions: {
+          attempts: 1
+        }
+      }
+    })
     clientCache.set(apiKey, client)
   }
   return client

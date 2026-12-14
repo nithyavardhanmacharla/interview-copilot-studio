@@ -12,9 +12,10 @@ import {
   Volume2,
   X
 } from 'lucide-react'
-import { STT_PROVIDERS } from '../../../shared/constants'
+import { getAudioCaptureMode, STT_PROVIDERS } from '../../../shared/constants'
 import type { ApiKeysPayload, STTProviderId } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { AudioModeSelector } from './AudioModeSelector'
 
 interface TranscriptViewProps {
   onToggleListening: () => Promise<void>
@@ -47,6 +48,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   const userInterim = useAppStore((s) => s.userInterim)
 
   const addTranscriptEntry = useAppStore((s) => s.addTranscriptEntry)
+  const toggleTranscriptSpeaker = useAppStore((s) => s.toggleTranscriptSpeaker)
   const triggerAnswer = useAppStore((s) => s.triggerAnswer)
   const startNewSession = useAppStore((s) => s.startNewSession)
   const clearTranscript = useAppStore((s) => s.clearTranscript)
@@ -110,6 +112,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   const sttAutoSwitched =
     effectiveSttProvider !== settings.stt.provider ||
     (telemetry.activeSttModel !== null && telemetry.activeSttModel !== configuredSttModel)
+  const audioMode = getAudioCaptureMode(settings.audio)
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -119,6 +122,14 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
           <span className="text-xs font-semibold text-slate-200">
             Transcript ({transcript.length})
           </span>
+          {settings.overlay.incognitoMode && (
+            <span
+              title="Incognito Mode active: this call will not be saved to History"
+              className="rounded-full bg-purple-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-purple-200 ring-1 ring-purple-400/35"
+            >
+              Incognito
+            </span>
+          )}
           <button
             onClick={() => setActiveTab('settings')}
             title="Click to configure STT engine in Settings"
@@ -167,15 +178,22 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         </div>
       </div>
 
-      {/* Live Dual-Channel Audio Telemetry Strip */}
+      {/* Live Audio Source Mode & Channel Telemetry Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-950/50 px-3 py-1.5 text-[10px] text-slate-300">
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Audio:
+          </span>
+          <AudioModeSelector compact />
+        </div>
+
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-1.5">
             <Volume2 className="h-3 w-3 text-sky-400" />
-            <span className="text-slate-400">System:</span>
+            <span className="text-slate-400">Sys:</span>
             {settings.audio.captureSystemAudio ? (
               <>
-                <div className="h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
+                <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-800">
                   <div
                     className={`h-full transition-all duration-75 ${
                       audioLevels.interviewerSpeaking ? 'bg-sky-400' : 'bg-sky-600/60'
@@ -183,7 +201,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                     style={{ width: `${dbToPercent(audioLevels.interviewerDb)}%` }}
                   />
                 </div>
-                <span className="w-10 font-mono text-slate-400">
+                <span className="w-9 font-mono text-slate-400">
                   {audioLevels.interviewerDb}dB
                 </span>
               </>
@@ -197,7 +215,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
             <span className="text-slate-400">Mic:</span>
             {settings.audio.captureMicrophone ? (
               <>
-                <div className="h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
+                <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-800">
                   <div
                     className={`h-full transition-all duration-75 ${
                       audioLevels.userSpeaking ? 'bg-emerald-400' : 'bg-emerald-600/60'
@@ -205,7 +223,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                     style={{ width: `${dbToPercent(audioLevels.userDb)}%` }}
                   />
                 </div>
-                <span className="w-10 font-mono text-slate-400">
+                <span className="w-9 font-mono text-slate-400">
                   {audioLevels.userDb}dB
                 </span>
               </>
@@ -213,11 +231,11 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
               <span className="text-slate-500">Off</span>
             )}
           </div>
-        </div>
 
-        <span className="font-mono text-slate-500">
-          VAD: {settings.audio.vadThresholdDb}dB
-        </span>
+          <span className="hidden font-mono text-slate-500 sm:inline">
+            VAD: {settings.audio.vadThresholdDb}dB
+          </span>
+        </div>
       </div>
 
       {/* Missing STT Key Warning or Active Capture / API Error Banner */}
@@ -263,7 +281,11 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
           <div className="py-8 text-center text-xs text-slate-400">
             <p className="mb-1.5">
               {isListening
-                ? 'Listening for system audio & microphone speech...'
+                ? audioMode === 'system'
+                  ? 'Listening to system audio [Interviewer]...'
+                  : audioMode === 'mic'
+                    ? 'Listening to microphone [You]...'
+                    : 'Listening for system audio & microphone speech...'
                 : 'No utterances captured yet.'}
             </p>
             <p className="text-[11px] text-slate-500">
@@ -285,8 +307,10 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                 }`}
               >
                 <div className="mb-1 flex items-center justify-between text-[10px]">
-                  <span
-                    className={`flex items-center gap-1 font-bold uppercase tracking-wide ${
+                  <button
+                    onClick={() => toggleTranscriptSpeaker(item.id)}
+                    title="Click to switch speaker ([Interviewer] ↔ [You])"
+                    className={`flex items-center gap-1 rounded px-1 py-0.5 font-bold uppercase tracking-wide transition hover:bg-white/10 ${
                       isInterviewer ? 'text-sky-300' : 'text-emerald-300'
                     }`}
                   >
@@ -295,8 +319,10 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                     ) : (
                       <User className="h-3 w-3" />
                     )}
-                    {isInterviewer ? '[Interviewer]' : '[You]'}
-                  </span>
+                    {isInterviewer
+                      ? `[${item.speakerLabel || 'Interviewer'}]`
+                      : '[You]'}
+                  </button>
                   <div className="flex items-center gap-2 text-slate-400">
                     {typeof item.sttLatencyMs === 'number' && (
                       <span className="font-mono">{item.sttLatencyMs}ms</span>
@@ -304,7 +330,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                     <span>{new Date(item.timestamp).toLocaleTimeString()}</span>
                     <button
                       onClick={() => void triggerAnswer({ questionOverride: item.text })}
-                      className="flex items-center gap-1 rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-sky-200 opacity-0 transition group-hover:opacity-100 hover:bg-sky-500/30"
+                      title="Generate AI answer from this line"
+                      className="flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 opacity-80 transition group-hover:opacity-100 hover:bg-sky-500/35"
                     >
                       <Sparkles className="h-2.5 w-2.5" /> Answer
                     </button>

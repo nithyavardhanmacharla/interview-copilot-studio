@@ -156,9 +156,17 @@ export const MockPracticeView: React.FC<MockPracticeViewProps> = ({
       )}
 
       <div className="flex-1 space-y-2.5 overflow-y-auto px-3 py-2.5">
-        {history.length === 0 && !streamingText ? (
-          <div className="py-10 text-center text-slate-400">
-            Click <strong>Start Interview</strong>. The AI interviewer will ask realistic questions tailored to your Resume + JD, evaluate your spoken or typed answer, and probe deeper.
+        {history.length === 0 && !streamingText && !isStreaming ? (
+          <div className="flex flex-col items-center gap-3 py-10 text-center text-slate-400">
+            <p className="max-w-sm leading-relaxed">
+              Practice solo before your real call. The AI interviewer uses your Resume and Job Description to ask realistic follow-ups and critique your spoken or typed answers.
+            </p>
+            <button
+              onClick={() => void handleStartMock()}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500/25 px-3.5 py-1.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/35"
+            >
+              <Play className="h-3.5 w-3.5" /> Start Mock Interview
+            </button>
           </div>
         ) : (
           history.map((turn, idx) => (
@@ -182,14 +190,18 @@ export const MockPracticeView: React.FC<MockPracticeViewProps> = ({
           ))
         )}
 
-        {streamingText && (
+        {streamingText ? (
           <div className="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2">
             <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-sky-300">
               AI Interviewer (speaking...)
             </div>
             <MarkdownRenderer content={streamingText} fontSize={settings.overlay.fontSize - 1} isStreaming />
           </div>
-        )}
+        ) : isStreaming ? (
+          <div className="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200 animate-pulse">
+            AI Interviewer is preparing the next question...
+          </div>
+        ) : null}
       </div>
 
       <div className="space-y-1.5 border-t border-white/10 bg-slate-950/80 px-3 py-2">
@@ -197,7 +209,13 @@ export const MockPracticeView: React.FC<MockPracticeViewProps> = ({
           rows={2}
           value={answerDraft}
           onChange={(e) => setAnswerDraft(e.target.value)}
-          placeholder="Speak into your mic or type your answer here..."
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault()
+              void handleSubmitCandidateAnswer()
+            }
+          }}
+          placeholder="Speak into your mic or type your answer (Enter to send, Shift+Enter for new line)..."
           className="w-full rounded-md border border-white/15 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400/50"
         />
         <div className="flex items-center justify-between">

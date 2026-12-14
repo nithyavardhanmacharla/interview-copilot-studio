@@ -395,11 +395,20 @@ async function openRegionSnipper(): Promise<void> {
     snipperWindow = null
   }
 
+  const settings = store.getSettings()
   const cursorPoint = screen.getCursorScreenPoint()
-  const display = screen.getDisplayNearestPoint(cursorPoint)
+  const explicitDisplay =
+    settings.overlay.targetDisplayId &&
+    !['active', 'cursor'].includes(settings.overlay.targetDisplayId)
+      ? screen.getAllDisplays().find((d) => String(d.id) === settings.overlay.targetDisplayId)
+      : undefined
+  const display = explicitDisplay ?? screen.getDisplayNearestPoint(cursorPoint)
 
-  // Capture crisp full-res screenshot of active display before showing snipper
-  const capture = await captureActiveScreenDataUrl(mainWindow, { format: 'png' })
+  // Capture crisp full-res PNG screenshot of exact target display before showing snipper
+  const capture = await captureActiveScreenDataUrl(mainWindow, {
+    format: 'png',
+    displayId: String(display.id)
+  })
 
   const win = new BrowserWindow({
     x: display.bounds.x,
@@ -425,7 +434,6 @@ async function openRegionSnipper(): Promise<void> {
   })
 
   win.setAlwaysOnTop(true, 'screen-saver', 2)
-  const settings = store.getSettings()
   applyCaptureExclusion(win, settings.overlay.contentProtection)
   applyToolWindowStyle(win)
 
@@ -713,9 +721,12 @@ async function handleGlobalHotkey(action: HotkeyAction): Promise<void> {
 
     case 'fullScreenAnalyze': {
       try {
+        const s = store.getSettings()
+        const isCrisp = s.overlay.captureResolution === 'crisp'
         const cap = await captureActiveScreenDataUrl(mainWindow, {
-          maxWidth: 1280,
-          format: 'jpeg'
+          maxWidth: isCrisp ? 2560 : 1280,
+          format: isCrisp ? 'png' : 'jpeg',
+          displayId: s.overlay.targetDisplayId
         })
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('screen:full-captured', cap)
@@ -748,6 +759,32 @@ app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return
   store = new LocalDataStore()
   lanServer = new LanCompanionServer()
+  lanServer.setCommandHandler(async (cmd) => {
+    if (cmd.action === 'snip') {
+      await openRegionSnipper()
+      return
+    }
+    if (cmd.action === 'full-screen') {
+      try {
+        const s = store.getSettings()
+        const isCrisp = s.overlay.captureResolution === 'crisp'
+        const cap = await captureActiveScreenDataUrl(mainWindow, {
+          maxWidth: isCrisp ? 2560 : 1280,
+          format: isCrisp ? 'png' : 'jpeg',
+          displayId: s.overlay.targetDisplayId
+        })
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('screen:full-captured', cap)
+        }
+      } catch (err) {
+        logMainDiagnostic(`companion full-screen failed: ${String(err)}`)
+      }
+      return
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('companion:command', cmd)
+    }
+  })
   shortcutManager = new GlobalShortcutManager()
 
   setupSystemAudioLoopback()

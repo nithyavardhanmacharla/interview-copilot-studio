@@ -10,7 +10,13 @@ import type {
 } from '../../shared/types'
 import type { LanCompanionServer } from '../services/companion/lanServer'
 import type { GlobalShortcutManager } from '../shortcuts'
-import { captureActiveScreenDataUrl, registerAudioAndScreenHandlers } from './audioHandlers'
+import { registerAppHandlers } from './appHandlers'
+import {
+  captureActiveScreenDataUrl,
+  listConnectedDisplays,
+  registerAudioAndScreenHandlers
+} from './audioHandlers'
+import { registerCodeHandlers } from './codeHandlers'
 import { registerLlmHandlers } from './llmHandlers'
 import { registerRagHandlers } from './ragHandlers'
 import { registerStorageHandlers, type LocalDataStore } from './storageHandlers'
@@ -50,12 +56,15 @@ export function registerAllHandlers(options: {
 
   registerAudioAndScreenHandlers({
     getMainWindow: controller.getMainWindow,
+    getSettings: () => store.getSettings(),
     openSnipper: controller.openSnipper
   })
 
   const liveStt = registerSttHandlers(store, controller.getMainWindow)
   registerRagHandlers(store, controller.getMainWindow)
   registerLlmHandlers(store, controller.getMainWindow, lanServer)
+  registerCodeHandlers()
+  registerAppHandlers(store)
 
   // Snipper coordination
   ipcMain.handle('snipper:submit-crop', (_ev, dataUrl: string) => {
@@ -107,7 +116,7 @@ export function registerAllHandlers(options: {
       const stealthAfter = controller.getStealthStatus()
       return {
         thumbnailDataUrl: capture.dataUrl,
-        displayCount: 1,
+        displayCount: listConnectedDisplays(win).length,
         capturedAt: Date.now(),
         stealthBefore,
         stealthAfter

@@ -1,10 +1,69 @@
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { basename } from 'path'
 import type { ContextDocument, DocumentKind } from '../../shared/types'
+import { streamWithFailover } from '../services/llm/failover'
+import type { ChatImageInput } from '../services/llm/types'
 import { chunkDocument, type StoredChunk } from '../services/rag/chunker'
 import { parseDocumentFromBuffer, parseDocumentFromPath } from '../services/rag/parser'
 import { fetchOllamaEmbedding, retrieveTopChunks } from '../services/rag/retriever'
 import type { LocalDataStore } from './storageHandlers'
+
+async function extractTextViaVisionOcr(
+  store: LocalDataStore,
+  images: ChatImageInput[],
+  filename: string
+): Promise<string> {
+  const settings = store.getSettings()
+  let extracted = ''
+  try {
+    await streamWithFailover({
+      store,
+      hasImages: true,
+      maxAttempts: 4,
+      preferredModelOverride:
+        settings.llm.provider === 'gemini' ? 'gemini-3.5-flash-lite' : undefined,
+      ttftTimeoutMs: 15000,
+      streamParams: {
+        systemPrompt:
+          'You are an accurate document OCR engine. Extract ALL visible text verbatim, preserving sections, bullet points, job titles, skills, and metrics. Output only the extracted plain text/Markdown with no commentary.',
+        messages: [
+          {
+            role: 'user',
+            content: `Extract all readable text from these document page(s) (${filename}).`,
+            images
+          }
+        ],
+        temperature: 0,
+        maxTokens: 2500,
+        geminiThinkingLevel: 'minimal',
+        signal: AbortSignal.timeout(45000),
+        onDelta: (chunk) => {
+          extracted += chunk
+        }
+      }
+    })
+  } catch (err) {
+    throw new Error(
+      `OCR required for image/scanned file "${filename}", but Vision OCR failed: ${err instanceof Error ? err.message : String(err)}`
+    )
+  }
+  return extracted.trim()
+}
+
+async function resolveParsedDocumentText(
+  store: LocalDataStore,
+  parsed: { text: string; ocrImages?: ChatImageInput[] },
+  label: string
+): Promise<string> {
+  if (parsed.text.trim().length >= 80) {
+    return parsed.text.trim()
+  }
+  if (parsed.ocrImages && parsed.ocrImages.length > 0) {
+    const ocrText = await extractTextViaVisionOcr(store, parsed.ocrImages, label)
+    return [parsed.text.trim(), ocrText].filter(Boolean).join('\n\n').trim()
+  }
+  return parsed.text.trim()
+}
 
 async function maybeAttachOllamaEmbeddings(
   chunks: StoredChunk[],
@@ -67,10 +126,25 @@ export function registerRagHandlers(
   ipcMain.handle('rag:open-and-ingest-files', async (_ev, kind: DocumentKind) => {
     const win = getMainWindow()
     const result = await dialog.showOpenDialog(win ?? undefined!, {
-      title: 'Select Resume, Job Description, or Project Documents',
+      title: 'Select Resume, Job Description, Spreadsheet, or Image Documents',
       properties: ['openFile', 'multiSelections'],
       filters: [
-        { name: 'Documents', extensions: ['pdf', 'docx', 'md', 'txt'] },
+        {
+          name: 'Documents, Sheets & Images',
+          extensions: [
+            'pdf',
+            'docx',
+            'xlsx',
+            'xls',
+            'csv',
+            'md',
+            'txt',
+            'png',
+            'jpg',
+            'jpeg',
+            'webp'
+          ]
+        },
         { name: 'All Files', extensions: ['*'] }
       ]
     })
@@ -81,14 +155,16 @@ export function registerRagHandlers(
 
     const added: ContextDocument[] = []
     for (const filePath of result.filePaths) {
+      const fileLabel = basename(filePath)
       const parsed = await parseDocumentFromPath(filePath)
-      if (!parsed.text.trim()) {
-        throw new Error(`No extractable text found in ${basename(filePath)}`)
+      const extractedText = await resolveParsedDocumentText(store, parsed, fileLabel)
+      if (!extractedText) {
+        throw new Error(`No extractable text found in ${fileLabel}`)
       }
       const doc = await addDocumentToStore(store, {
-        name: basename(filePath),
+        name: fileLabel,
         kind,
-        text: parsed.text,
+        text: extractedText,
         fileType: parsed.fileType,
         sizeBytes: parsed.sizeBytes
       })
@@ -109,13 +185,14 @@ export function registerRagHandlers(
         payload.name,
         payload.name
       )
-      if (!parsed.text.trim()) {
+      const extractedText = await resolveParsedDocumentText(store, parsed, payload.name)
+      if (!extractedText) {
         throw new Error(`No extractable text found in ${payload.name}`)
       }
       const doc = await addDocumentToStore(store, {
         name: payload.name,
         kind: payload.kind,
-        text: parsed.text,
+        text: extractedText,
         fileType: parsed.fileType,
         sizeBytes: parsed.sizeBytes
       })

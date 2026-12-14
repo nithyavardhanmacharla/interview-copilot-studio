@@ -1,29 +1,31 @@
 # InterviewCopilot Studio (`AudioDisplayHost`)
 
-A cross-platform (Windows 10/11 primary) real-time AI meeting & interview assistant desktop application built with Electron, React, TypeScript, and Tailwind CSS. Features dual system + microphone audio capture, Voice Activity Detection (VAD), pluggable speech-to-text, multimodal screen/code analysis, local BM25/TF-IDF RAG, multi-provider LLM streaming (BYOK + offline Ollama), Windows capture-exclusion controls, and a LAN mobile teleprompter companion.
+A cross-platform (Windows 10/11 primary) real-time AI meeting & interview assistant desktop application built with Electron, React, TypeScript, and Tailwind CSS. Features dual system + microphone audio capture (`System + Mic`, `System Only`, or `Mic Only`), Voice Activity Detection (VAD), pluggable & diarized speech-to-text, multimodal screen/code analysis, interactive **Mermaid block diagrams** and **KaTeX math formulas**, local OCR/spreadsheet/BM25 RAG, fast multi-provider LLM streaming (BYOK + offline Ollama), encrypted local vault storage, Windows capture-exclusion controls, and an interactive LAN mobile teleprompter remote.
 
 ---
 
 ## Install on Windows (Pre-Built Installer)
 
 1. Go to the [**Latest Releases**](https://github.com/nithyavardhanmacharla/interview-copilot-studio/releases/latest) page.
-2. Download **`AudioDisplayHost-Setup-1.0.0.exe`**.
+2. Download **`AudioDisplayHost-Setup-1.1.0.exe`**.
 3. Run the installer to install per-user into `%LOCALAPPDATA%\Programs\AudioDisplayHost` with Desktop & Start Menu shortcuts.
-4. Open **Settings** inside the app to add your API keys (encrypted locally via OS `safeStorage`) or connect a local **Ollama** instance for 100% offline use.
+4. Open the app (or click the amber/settings prompt directly inside **Live**) to add your API keys (encrypted locally via OS `safeStorage`) or connect a local **Ollama** instance for 100% offline use.
 
 ---
 
-## Key Features
+## Key Features (`v1.1.0`)
 
-- **Always-On-Top Transparent Overlay:** Frameless dark-glass teleprompter UI with compact bar mode, adjustable opacity (`30%`–`100%`), font sizing, auto-scroll, and system tray controls.
-- **Windows Capture Protection & Focus Controls:** Uses Electron `setContentProtection` + native Win32 FFI (`koffi` -> `user32.dll`) for `WDA_EXCLUDEFROMCAPTURE` (`0x11`), `WS_EX_TOOLWINDOW` (hidden from taskbar/Alt+Tab), `WS_EX_NOACTIVATE` passive stealth mode, click-through ghost mode, and built-in **Stealth Diagnostics** (live OS flag readout + screen-share self-test).
-- **Dual-Channel Audio + VAD:** Zero-virtual-cable Windows WASAPI system audio loopback (`[Interviewer]`) + microphone (`[You]`), live dB meters, pre-roll WAV segmentation, and auto-question detection.
-- **Pluggable STT Pipeline:** Groq Whisper (`whisper-large-v3-turbo`), OpenAI Whisper (`whisper-1`), Deepgram Streaming WebSocket (`nova-3`), Local OpenAI-compatible Whisper (`faster-whisper-server` / `whisper.cpp`), plus Browser Web Speech fallback.
-- **Multimodal Coding & Screen Analysis:** Full-screen capture, interactive frozen-screen region snipper (`Ctrl+Shift+S`), and multi-screenshot queue (`Ctrl+Shift+Enter`).
-- **Multi-Provider LLM Streaming:** Google Gemini (`gemini-4-hydrogen`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, etc. with configurable `thinkingLevel`), Groq, OpenAI, Anthropic Claude, OpenRouter, and Local Ollama (`/api/tags` + vision models).
-- **Local Personal Context & RAG:** Parse local PDF, DOCX, Markdown, and TXT files (Resume, JD, Project Notes) with overlapping chunking and hybrid BM25 + TF-IDF retrieval (optional Ollama embeddings).
-- **Interview Modes & Post-Call Debrief:** Behavioral (STAR), Technical, Coding/DSA, System Design, Solo Mock Practice (with optional TTS), one-click refinements (`Shorter`, `Go Deeper`, `Give Example`, `Explain Simply`, `Add Code`), session history, and Markdown export.
-- **Headless LAN Wi-Fi Companion:** Built-in local HTTP + WebSocket server with 6-digit PIN and scannable QR code to mirror live answers on a phone or tablet.
+- **Always-On-Top Transparent Overlay:** Frameless dark-glass teleprompter UI with organized tabs (**Live**, **Transcript**, **Resume**, **Mock**, **History**, **Settings**), always-ready question input bar, Stop/Clear controls, compact bar mode, adjustable opacity (`30%`–`100%`), font sizing, auto-scroll, and system tray controls.
+- **Interactive Block Diagrams & Math Formulas:** Automatically renders **Mermaid SVG block diagrams** (System Design, architecture flows, plus 1-click **Add Diagram** refine) with pan/zoom and SVG copy, and renders equations/Big-O complexities cleanly via **KaTeX** (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`).
+- **Low-Latency Streaming & Smart Auto-Failover:** Turbo default (`gemini-3.5-flash-lite` + minimal thinking), 0ms instant question heuristics, `6.5s` TTFT stall timeout + model cooldown failover (plus inline **⚡ Switch to Turbo & Re-run**), and lazy local Ollama fallback.
+- **Windows Capture Protection & Focus Controls:** Electron `setContentProtection` + native Win32 FFI (`koffi` -> `user32.dll`) for `WDA_EXCLUDEFROMCAPTURE` (`0x11`), `WS_EX_TOOLWINDOW` (hidden from taskbar/Alt+Tab), `WS_EX_NOACTIVATE` passive stealth lock, click-through ghost mode, and built-in **Stealth Diagnostics & Screen-Share Proof Test**.
+- **Flexible Dual-Channel Audio + Diarization + Noise Filter:** Zero-virtual-cable Windows WASAPI system audio loopback (`[Interviewer]`) + microphone (`[You]`) with live mode switcher (`System + Mic`, `System Audio`, `Mic Only`), speaker diarization labels (`[Interviewer 1]`, `[Interviewer 2]` on Deepgram / OpenAI Diarize), clickable speaker relabeling, ambient noise duration filter, and live dB meters.
+- **Pluggable STT Pipeline:** Groq Whisper (`whisper-large-v3-turbo`), OpenAI Audio (`whisper-1`, `gpt-4o-mini-transcribe`, `gpt-4o-transcribe-diarize`), Google Gemini Transcribe / Live WSS, Deepgram Streaming WebSocket (`nova-3`), Local OpenAI-compatible Whisper, plus Browser Web Speech fallback.
+- **Multimodal Coding & Multi-Monitor Screen Analysis:** Monitor selector, **Fast (`1280px` JPEG)** vs **Crisp OCR (`2560px` PNG)** capture quality, interactive cursor-display region snipper (`Ctrl+Shift+S`), multi-screenshot queue (`Ctrl+Shift+Enter`), plus an isolated **Python / JavaScript / TypeScript** local snippet test runner inside code blocks.
+- **Local OCR, Spreadsheets & Smarter RAG:** Parses PDFs (with automatic Vision OCR for scanned PDFs), DOCX, Excel/CSV spreadsheets (`.xlsx`, `.xls`, `.csv`), image resumes (`.png`, `.jpg`, `.webp`), Markdown, and TXT files locally using hybrid BM25 + stemming/synonyms + bigram matching + TF-IDF retrieval.
+- **Encrypted Storage, Incognito Mode & Wipe Controls:** AES-256-GCM vault encryption (key sealed by OS DPAPI `safeStorage`) for saved resumes and interview history, **Incognito Mode** (`Don't Save History`), and 2-step **Wipe Local Data**.
+- **Interactive LAN Wi-Fi Companion Remote:** Built-in HTTP + WebSocket companion server with 6-digit PIN & QR code to view live answers (including offline Mermaid diagrams & KaTeX math) and remotely trigger **Ask**, **Stop**, **Listen/Pause**, **Snip**, **Capture Screen**, modes, and refines from your phone.
+- **Offline Diagnostics & Update Checker:** 1-click **Ollama / Local Whisper** readiness checker and **GitHub Releases** update checker in Settings.
 
 ---
 
@@ -70,12 +72,12 @@ npm run build
 npm run package:win
 ```
 
-The NSIS installer is generated in `dist/AudioDisplayHost Setup 1.0.0.exe`.
+The NSIS installer is generated in `dist/AudioDisplayHost Setup 1.1.0.exe`.
 
 ---
 
 ## Privacy & Security
 
 - `contextIsolation: true`, `nodeIntegration: false`, strict typed preload IPC bridge.
-- All API keys are encrypted locally using Electron `safeStorage` (OS credential vault).
-- All documents, transcripts, and interview sessions are stored locally in `%APPDATA%\AudioDisplayHost\studio-store.json`.
+- All API keys and the local AES-256-GCM vault key are encrypted locally using Electron `safeStorage` (OS credential vault).
+- All documents, transcripts, and interview sessions are stored locally in `%APPDATA%\AudioDisplayHost\studio-store.json` (or skipped in **Incognito Mode**).

@@ -66,6 +66,7 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
       store.addTranscriptEntry({
         id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         speaker: ev.speaker,
+        speakerLabel: ev.speakerLabel,
         text: ev.text,
         timestamp: Date.now(),
         isFinal: true,
@@ -186,6 +187,49 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
       }
     })
 
+    const unsubCompanion = window.copilotApi.onCompanionCommand((cmd) => {
+      const store = useAppStore.getState()
+      switch (cmd.action) {
+        case 'toggle-listen':
+          void toggleListening()
+          break
+        case 'ask':
+          void store.triggerAnswer(
+            cmd.question?.trim() ? { questionOverride: cmd.question.trim() } : undefined
+          )
+          break
+        case 'stop':
+          if (store.activeRequestId) {
+            void window.copilotApi.abortLlmStream(store.activeRequestId)
+            useAppStore.setState({
+              isStreaming: false,
+              activeRequestId: null,
+              streamingStatusText: null
+            })
+          }
+          break
+        case 'clear':
+          void store.clearActiveBuffer()
+          break
+        case 'mode':
+          if (cmd.mode) {
+            store.setMode(cmd.mode)
+          }
+          break
+        case 'refine':
+          if (cmd.refineAction && store.currentAnswer.trim()) {
+            void store.triggerAnswer({
+              questionOverride: store.currentQuestion,
+              refineAction: cmd.refineAction,
+              previousAnswer: store.currentAnswer
+            })
+          }
+          break
+        default:
+          break
+      }
+    })
+
     return () => {
       flushBufferedDelta()
       unsubLlm()
@@ -196,6 +240,7 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
       unsubFull()
       unsubTab()
       unsubHotkeys()
+      unsubCompanion()
     }
   }, [toggleListening])
 }

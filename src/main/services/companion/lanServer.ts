@@ -1,9 +1,40 @@
 import crypto from 'crypto'
+import { readFileSync } from 'fs'
 import http from 'http'
 import os from 'os'
 import QRCode from 'qrcode'
 import { WebSocket, WebSocketServer } from 'ws'
-import type { CompanionSnapshot, CompanionStatus } from '../../../shared/types'
+import type {
+  CompanionRemoteCommand,
+  CompanionSnapshot,
+  CompanionStatus
+} from '../../../shared/types'
+
+const vendorAssetCache = new Map<string, Buffer>()
+
+function readVendorAsset(modulePath: string): Buffer | null {
+  const cached = vendorAssetCache.get(modulePath)
+  if (cached) return cached
+  try {
+    const resolved = require.resolve(modulePath)
+    const buf = readFileSync(resolved)
+    vendorAssetCache.set(modulePath, buf)
+    return buf
+  } catch {
+    return null
+  }
+}
+
+const VALID_REMOTE_ACTIONS = new Set([
+  'ask',
+  'stop',
+  'clear',
+  'refine',
+  'mode',
+  'toggle-listen',
+  'snip',
+  'full-screen'
+])
 
 function getLocalIpv4Addresses(): string[] {
   const ifaces = os.networkInterfaces()
@@ -30,6 +61,10 @@ function buildMobileHtml(): string {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Teleprompter Companion</title>
+  <link rel="stylesheet" href="/vendor/katex.min.css" />
+  <script defer src="/vendor/katex.min.js"></script>
+  <script defer src="/vendor/auto-render.min.js"></script>
+  <script defer src="/vendor/mermaid.min.js"></script>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -73,7 +108,7 @@ function buildMobileHtml(): string {
     .status-dot.ok { background: #10b981; }
     main {
       flex: 1;
-      padding: 14px;
+      padding: 12px 14px 28px;
       max-width: 820px;
       width: 100%;
       margin: 0 auto;
@@ -87,7 +122,7 @@ function buildMobileHtml(): string {
       padding: 20px;
       text-align: center;
     }
-    input[type="text"] {
+    .pin-input {
       width: 100%;
       padding: 12px;
       margin: 12px 0;
@@ -103,11 +138,51 @@ function buildMobileHtml(): string {
       background: #2563eb;
       color: #fff;
       border: none;
-      padding: 10px 16px;
-      border-radius: 10px;
+      padding: 8px 12px;
+      border-radius: 9px;
       font-weight: 600;
-      font-size: 14px;
+      font-size: 12.5px;
       cursor: pointer;
+    }
+    .ctrl-panel {
+      background: #10141f;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 12px;
+      padding: 10px;
+      margin-bottom: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .cbtn {
+      background: rgba(255,255,255,0.08);
+      color: #e2e8f0;
+      border: 1px solid rgba(255,255,255,0.12);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .cbtn:active { transform: scale(0.97); }
+    .cbtn-sky { background: rgba(14,165,233,0.22); border-color: rgba(56,189,248,0.4); color: #e0f2fe; }
+    .cbtn-green { background: rgba(16,185,129,0.2); border-color: rgba(52,211,153,0.4); color: #d1fae5; }
+    .cbtn-red { background: rgba(244,63,94,0.2); border-color: rgba(251,113,133,0.4); color: #ffe4e6; }
+    .ask-row {
+      display: flex;
+      gap: 6px;
+    }
+    .ask-input {
+      flex: 1;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.15);
+      background: #090c14;
+      color: #f8fafc;
+      font-size: 13px;
     }
     .question-box {
       background: rgba(59, 130, 246, 0.12);
@@ -116,7 +191,7 @@ function buildMobileHtml(): string {
       padding: 10px 12px;
       font-size: 14px;
       color: #dbeafe;
-      margin-bottom: 12px;
+      margin-bottom: 10px;
     }
     .answer-box {
       background: #111520;
@@ -125,7 +200,7 @@ function buildMobileHtml(): string {
       padding: 14px 16px;
       font-size: 16px;
       line-height: 1.55;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
     }
     .answer-box h1, .answer-box h2, .answer-box h3 {
       margin: 12px 0 6px;
@@ -151,6 +226,22 @@ function buildMobileHtml(): string {
       font-size: 0.9em;
     }
     .answer-box pre code { background: none; padding: 0; }
+    .answer-box .diagram-card {
+      background: #080b12;
+      border: 1px solid rgba(56,189,248,0.28);
+      border-radius: 12px;
+      padding: 10px;
+      margin: 10px 0;
+      overflow-x: auto;
+    }
+    .answer-box .diagram-card svg { max-width: 100%; height: auto; }
+    .katex-display {
+      overflow-x: auto;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid rgba(56,189,248,0.22);
+      background: rgba(15,23,42,0.7);
+    }
     .answer-box ul { padding-left: 18px; margin: 6px 0; }
     .answer-box li { margin-bottom: 6px; }
     .transcript-box {
@@ -174,7 +265,7 @@ function buildMobileHtml(): string {
   <header>
     <div style="display:flex;align-items:center;gap:8px;">
       <span id="dot" class="status-dot"></span>
-      <strong style="font-size:14px;">Companion Teleprompter</strong>
+      <strong style="font-size:14px;">Phone Companion</strong>
       <span id="modeBadge" class="badge">waiting</span>
     </div>
     <span id="latencyMeta" class="meta">Disconnected</span>
@@ -182,12 +273,36 @@ function buildMobileHtml(): string {
   <main>
     <div id="authView" class="pin-card" style="display:none;">
       <h3 style="margin-top:0;">Enter 6-Digit Pairing PIN</h3>
-      <p style="font-size:13px;color:#94a3b8;">Shown in AudioDisplayHost Settings &rarr; Headless Companion</p>
-      <input id="pinInput" type="text" maxlength="6" inputmode="numeric" placeholder="000000" />
+      <p style="font-size:13px;color:#94a3b8;">Shown in AudioDisplayHost Settings &rarr; Phone &amp; Shortcuts</p>
+      <input id="pinInput" class="pin-input" type="text" maxlength="6" inputmode="numeric" placeholder="000000" />
       <button onclick="submitPin()">Connect</button>
       <p id="pinErr" style="color:#f87171;font-size:12px;min-height:18px;"></p>
     </div>
     <div id="liveView" style="display:none;">
+      <div class="ctrl-panel">
+        <div class="ask-row">
+          <input id="remoteAskInput" class="ask-input" type="text" placeholder="Type prompt or question for AI..." onkeydown="if(event.key==='Enter') sendCustomAsk()" />
+          <button class="cbtn cbtn-sky" onclick="sendCustomAsk()">Ask</button>
+        </div>
+        <div class="btn-row">
+          <button class="cbtn cbtn-green" onclick="sendCmd({action:'toggle-listen'})">Listen/Pause</button>
+          <button class="cbtn cbtn-sky" onclick="sendCmd({action:'ask'})">Answer Last</button>
+          <button class="cbtn cbtn-red" onclick="sendCmd({action:'stop'})">Stop</button>
+          <button class="cbtn" onclick="sendCmd({action:'full-screen'})">Capture Screen</button>
+          <button class="cbtn" onclick="sendCmd({action:'snip'})">Snip</button>
+          <button class="cbtn" onclick="sendCmd({action:'clear'})">Clear</button>
+        </div>
+        <div class="btn-row">
+          <button class="cbtn" onclick="sendCmd({action:'mode',mode:'behavioral'})">STAR</button>
+          <button class="cbtn" onclick="sendCmd({action:'mode',mode:'technical'})">Tech</button>
+          <button class="cbtn" onclick="sendCmd({action:'mode',mode:'coding'})">Code</button>
+          <button class="cbtn" onclick="sendCmd({action:'mode',mode:'system-design'})">Design</button>
+          <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'shorter'})">Shorter</button>
+          <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'deeper'})">Deeper</button>
+          <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'add-code'})">+Code</button>
+          <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'add-diagram'})">+Diagram</button>
+        </div>
+      </div>
       <div id="questionBox" class="question-box">Waiting for question...</div>
       <div id="answerBox" class="answer-box"><em>Live AI responses will stream here in real time.</em></div>
       <div class="transcript-box" id="transcriptBox"></div>
@@ -202,13 +317,56 @@ function buildMobileHtml(): string {
       return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     }
 
-    function renderMiniMarkdown(md) {
+    function sendCmd(payload) {
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify(Object.assign({ type: 'cmd' }, payload)));
+      document.getElementById('latencyMeta').textContent = 'Sent: ' + payload.action;
+    }
+
+    function sendCustomAsk() {
+      const inp = document.getElementById('remoteAskInput');
+      const q = (inp.value || '').trim();
+      if (!q) {
+        sendCmd({ action: 'ask' });
+        return;
+      }
+      inp.value = '';
+      sendCmd({ action: 'ask', question: q });
+    }
+
+    let mermaidInited = false;
+    function ensureMermaidInit() {
+      if (mermaidInited || !window.mermaid) return false;
+      window.mermaid.initialize({
+        startOnLoad: false,
+        suppressErrorRendering: true,
+        securityLevel: 'strict',
+        theme: 'dark',
+        flowchart: { curve: 'basis', htmlLabels: false }
+      });
+      mermaidInited = true;
+      return true;
+    }
+
+    function renderMiniMarkdown(md, isStreaming) {
       if (!md) return '<em>Waiting for response...</em>';
       const codeBlocks = [];
+      const mathBlocks = [];
       let text = md.replace(/\`\`\`([\\w+-]*)\\n([\\s\\S]*?)\`\`\`/g, function(_, lang, code) {
         const idx = codeBlocks.length;
-        codeBlocks.push('<pre><code>' + escapeHtml(code) + '</code></pre>');
+        const cleanLang = (lang || '').trim().toLowerCase();
+        if (cleanLang === 'mermaid' && !isStreaming) {
+          codeBlocks.push('<div class="diagram-card"><div class="mermaid-pending" data-mermaid="' + escapeHtml(code).replace(/"/g, '&quot;') + '"><pre><code>' + escapeHtml(code) + '</code></pre></div></div>');
+        } else {
+          codeBlocks.push('<pre><code>' + escapeHtml(code) + '</code></pre>');
+        }
         return '@@CODEBLOCK_' + idx + '@@';
+      });
+      text = text.replace(/\\$\\$([\\s\\S]*?)\\$\\$|\\\\\\[([\\s\\S]*?)\\\\\\]/g, function(_, d1, d2) {
+        const idx = mathBlocks.length;
+        const inner = (d1 !== undefined ? d1 : d2) || '';
+        mathBlocks.push('$$' + escapeHtml(inner) + '$$');
+        return '@@MATHBLOCK_' + idx + '@@';
       });
       text = escapeHtml(text);
       text = text.replace(/\`([^\`]+)\`/g, '<code>$1</code>');
@@ -219,8 +377,41 @@ function buildMobileHtml(): string {
       text = text.replace(/^[\\-\\*] (.+)$/gm, '<li>$1</li>');
       text = text.replace(/(<li>[\\s\\S]*?<\\/li>)/g, '<ul>$1</ul>').replace(/<\\/ul>\\s*<ul>/g, '');
       text = text.replace(/\\n/g, '<br/>');
+      text = text.replace(/@@MATHBLOCK_(\\d+)@@/g, function(_, i) { return mathBlocks[Number(i)] || ''; });
       text = text.replace(/@@CODEBLOCK_(\\d+)@@/g, function(_, i) { return codeBlocks[Number(i)] || ''; });
       return text;
+    }
+
+    async function enhanceAnswerVisuals(ansBox) {
+      try {
+        if (window.renderMathInElement) {
+          window.renderMathInElement(ansBox, {
+            delimiters: [
+              { left: '$$', right: '$$', display: true },
+              { left: '\\\\[', right: '\\\\]', display: true },
+              { left: '$', right: '$', display: false },
+              { left: '\\\\(', right: '\\\\)', display: false }
+            ],
+            throwOnError: false,
+            strict: false
+          });
+        }
+      } catch {}
+      try {
+        if (ensureMermaidInit()) {
+          const pending = ansBox.querySelectorAll('.mermaid-pending');
+          for (let i = 0; i < pending.length; i++) {
+            const el = pending[i];
+            const src = el.getAttribute('data-mermaid') || '';
+            if (!src.trim()) continue;
+            try {
+              const id = 'mob_mmd_' + Date.now() + '_' + i;
+              const out = await window.mermaid.render(id, src);
+              el.innerHTML = out.svg;
+            } catch {}
+          }
+        }
+      } catch {}
     }
 
     function showAuth(msg) {
@@ -256,7 +447,9 @@ function buildMobileHtml(): string {
           const data = JSON.parse(ev.data);
           document.getElementById('modeBadge').textContent = data.mode || 'live';
           document.getElementById('questionBox').textContent = data.question || 'Listening...';
-          document.getElementById('answerBox').innerHTML = renderMiniMarkdown(data.answerMarkdown || '');
+          const ansEl = document.getElementById('answerBox');
+          ansEl.innerHTML = renderMiniMarkdown(data.answerMarkdown || '', Boolean(data.isStreaming));
+          void enhanceAnswerVisuals(ansEl);
           const metaParts = [];
           if (data.isStreaming) metaParts.push('Streaming...');
           if (data.ttftMs) metaParts.push('TTFT ' + data.ttftMs + 'ms');
@@ -267,7 +460,7 @@ function buildMobileHtml(): string {
           const rows = (data.transcript || []).slice(-12);
           tBox.innerHTML = rows.map(r => {
             const cls = r.speaker === 'interviewer' ? 't-int' : 't-you';
-            const tag = r.speaker === 'interviewer' ? '[Interviewer]' : '[You]';
+            const tag = r.speakerLabel ? '[' + escapeHtml(r.speakerLabel) + ']' : (r.speaker === 'interviewer' ? '[Interviewer]' : '[You]');
             return '<div class="t-row"><span class="t-tag ' + cls + '">' + tag + '</span>' + escapeHtml(r.text) + '</div>';
           }).join('');
           tBox.scrollTop = tBox.scrollHeight;
@@ -304,12 +497,17 @@ export class LanCompanionServer {
   private pin = generateSixDigitPin()
   private running = false
   private lastError: string | undefined
+  private commandHandler?: (cmd: CompanionRemoteCommand) => void
   private latestSnapshot: CompanionSnapshot = {
     mode: 'technical',
     question: '',
     answerMarkdown: '',
     isStreaming: false,
     transcript: []
+  }
+
+  setCommandHandler(handler: (cmd: CompanionRemoteCommand) => void): void {
+    this.commandHandler = handler
   }
 
   async start(port: number): Promise<CompanionStatus> {
@@ -327,6 +525,64 @@ export class LanCompanionServer {
     return new Promise((resolve) => {
       const server = http.createServer((req, res) => {
         const reqUrl = new URL(req.url || '/', `http://localhost:${this.port}`)
+        if (reqUrl.pathname === '/vendor/mermaid.min.js') {
+          const js = readVendorAsset('mermaid/dist/mermaid.min.js')
+          if (!js) {
+            res.writeHead(404)
+            res.end()
+            return
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600'
+          })
+          res.end(js)
+          return
+        }
+        if (reqUrl.pathname === '/vendor/katex.min.js') {
+          const js = readVendorAsset('katex/dist/katex.min.js')
+          res.writeHead(js ? 200 : 404, {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600'
+          })
+          res.end(js ?? '')
+          return
+        }
+        if (reqUrl.pathname === '/vendor/auto-render.min.js') {
+          const js = readVendorAsset('katex/dist/contrib/auto-render.min.js')
+          res.writeHead(js ? 200 : 404, {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600'
+          })
+          res.end(js ?? '')
+          return
+        }
+        if (reqUrl.pathname === '/vendor/katex.min.css') {
+          const css = readVendorAsset('katex/dist/katex.min.css')
+          res.writeHead(css ? 200 : 404, {
+            'Content-Type': 'text/css; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600'
+          })
+          res.end(css ?? '')
+          return
+        }
+        if (reqUrl.pathname.startsWith('/vendor/fonts/')) {
+          const fileName = reqUrl.pathname.slice('/vendor/fonts/'.length)
+          if (/^[A-Za-z0-9_.-]+\.(woff2?|ttf)$/.test(fileName)) {
+            const fontBuf = readVendorAsset(`katex/dist/fonts/${fileName}`)
+            if (fontBuf) {
+              res.writeHead(200, {
+                'Content-Type': fileName.endsWith('.woff2') ? 'font/woff2' : 'application/octet-stream',
+                'Cache-Control': 'public, max-age=86400'
+              })
+              res.end(fontBuf)
+              return
+            }
+          }
+          res.writeHead(404)
+          res.end()
+          return
+        }
         if (reqUrl.pathname === '/api/snapshot') {
           if (reqUrl.searchParams.get('pin') !== this.pin) {
             res.writeHead(401, { 'Content-Type': 'application/json' })
@@ -356,6 +612,33 @@ export class LanCompanionServer {
         }
         this.clients.add(ws)
         ws.send(JSON.stringify(this.latestSnapshot))
+
+        ws.on('message', (rawMsg) => {
+          try {
+            const parsed = JSON.parse(rawMsg.toString()) as {
+              type?: string
+              action?: string
+              refineAction?: CompanionRemoteCommand['refineAction']
+              mode?: CompanionRemoteCommand['mode']
+              question?: string
+            }
+            if (
+              parsed.type === 'cmd' &&
+              parsed.action &&
+              VALID_REMOTE_ACTIONS.has(parsed.action)
+            ) {
+              this.commandHandler?.({
+                action: parsed.action as CompanionRemoteCommand['action'],
+                refineAction: parsed.refineAction,
+                mode: parsed.mode,
+                question: typeof parsed.question === 'string' ? parsed.question.slice(0, 2000) : undefined
+              })
+            }
+          } catch {
+            // ignore invalid remote payload
+          }
+        })
+
         ws.on('close', () => {
           this.clients.delete(ws)
         })
@@ -423,9 +706,16 @@ export class LanCompanionServer {
   }
 
   broadcastSnapshot(snapshot: CompanionSnapshot): void {
-    this.latestSnapshot = snapshot
+    const mergedSnapshot: CompanionSnapshot = {
+      ...snapshot,
+      transcript:
+        snapshot.transcript.length > 0
+          ? snapshot.transcript
+          : this.latestSnapshot.transcript
+    }
+    this.latestSnapshot = mergedSnapshot
     if (!this.running || this.clients.size === 0) return
-    const payload = JSON.stringify(snapshot)
+    const payload = JSON.stringify(mergedSnapshot)
     for (const client of this.clients) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(payload)

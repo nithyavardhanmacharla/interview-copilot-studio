@@ -26,6 +26,7 @@ export class DeepgramStreamManager {
     apiKey: string
     model: string
     language: string
+    diarize?: boolean
     onEvent: (event: DeepgramStreamEvent) => void
     onFailure?: (reason: string, hadTranscript: boolean) => void
     onReconnectNeeded?: (code: number) => void
@@ -57,6 +58,7 @@ export class DeepgramStreamManager {
 
     const modelId = options.model || 'nova-3'
     const cleanLang = (options.language || '').trim()
+    const diarizeEnabled = Boolean(options.diarize && options.speaker === 'interviewer')
     const params = new URLSearchParams({
       model: modelId,
       ...(cleanLang && cleanLang.toLowerCase() !== 'auto'
@@ -65,6 +67,7 @@ export class DeepgramStreamManager {
       punctuate: 'true',
       interim_results: 'true',
       smart_format: 'true',
+      ...(diarizeEnabled ? { diarize: 'true' } : {}),
       endpointing: '400',
       encoding: 'linear16',
       sample_rate: '16000',
@@ -118,16 +121,45 @@ export class DeepgramStreamManager {
         const msg = JSON.parse(rawData.toString()) as {
           type?: string
           is_final?: boolean
-          channel?: { alternatives?: Array<{ transcript?: string }> }
+          channel?: {
+            alternatives?: Array<{
+              transcript?: string
+              words?: Array<{ speaker?: number }>
+            }>
+          }
         }
         if (msg.type !== 'Results') return
-        const transcript = msg.channel?.alternatives?.[0]?.transcript?.trim() ?? ''
+        const alt = msg.channel?.alternatives?.[0]
+        const transcript = alt?.transcript?.trim() ?? ''
         if (!transcript) return
         session.receivedResult = true
         options.onSuccess?.()
+
+        let speakerLabel: string | undefined
+        if (diarizeEnabled && Array.isArray(alt?.words) && alt.words.length > 0) {
+          const counts = new Map<number, number>()
+          for (const w of alt.words) {
+            if (typeof w.speaker === 'number') {
+              counts.set(w.speaker, (counts.get(w.speaker) ?? 0) + 1)
+            }
+          }
+          let topSpk: number | undefined
+          let topCount = 0
+          for (const [spk, cnt] of counts.entries()) {
+            if (cnt > topCount) {
+              topSpk = spk
+              topCount = cnt
+            }
+          }
+          if (topSpk !== undefined) {
+            speakerLabel = `Interviewer ${topSpk + 1}`
+          }
+        }
+
         const latencyMs = Math.max(0, Date.now() - session.lastSendAt)
         options.onEvent({
           speaker: options.speaker,
+          speakerLabel,
           text: transcript,
           isFinal: Boolean(msg.is_final),
           latencyMs,

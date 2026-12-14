@@ -1,5 +1,7 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
+  ChevronDown,
+  ChevronRight,
   FileText,
   FolderOpen,
   Plus,
@@ -33,12 +35,22 @@ export const ContextHub: React.FC = () => {
   const [pasteName, setPasteName] = useState('')
   const [pasteText, setPasteText] = useState('')
   const [busy, setBusy] = useState(false)
+  const [showPasteBox, setShowPasteBox] = useState(documents.length === 0)
+  const [showRagInspector, setShowRagInspector] = useState(false)
 
   const [ragQuery, setRagQuery] = useState('')
   const [ragHits, setRagHits] = useState<RagRetrievedChunk[]>([])
 
   const [personaDraft, setPersonaDraft] = useState(settings.persona)
   const [personaSavedMsg, setPersonaSavedMsg] = useState(false)
+
+  useEffect(() => {
+    setPersonaDraft(settings.persona)
+  }, [settings.persona])
+
+  const resumeCount = documents.filter((d) => d.kind === 'resume').length
+  const jdCount = documents.filter((d) => d.kind === 'jd').length
+  const projectCount = documents.filter((d) => d.kind === 'project').length
 
   const handleUploadFiles = async (kind: DocumentKind): Promise<void> => {
     setBusy(true)
@@ -48,7 +60,7 @@ export const ContextHub: React.FC = () => {
       if (res.added.length > 0) {
         setStatusNotice({
           type: 'info',
-          text: `Indexed ${res.added.length} ${kind} document(s) into local RAG.`
+          text: `Added ${res.added.length} ${kind === 'jd' ? 'Job Description' : kind} file(s).`
         })
       }
     } catch (err) {
@@ -66,13 +78,17 @@ export const ContextHub: React.FC = () => {
     setBusy(true)
     try {
       const res = await window.copilotApi.ingestText(
-        pasteName.trim() || `${uploadKind.toUpperCase()} Context`,
+        pasteName.trim() || `${uploadKind === 'jd' ? 'Job Description' : uploadKind.toUpperCase()} Notes`,
         uploadKind,
         pasteText
       )
       setDocuments(res.docs)
       setPasteName('')
       setPasteText('')
+      setStatusNotice({
+        type: 'info',
+        text: 'Notes indexed locally for AI answers.'
+      })
     } catch (err) {
       setStatusNotice({
         type: 'error',
@@ -104,73 +120,124 @@ export const ContextHub: React.FC = () => {
   }
 
   return (
-    <div className="h-full space-y-4 overflow-y-auto px-3.5 py-3 text-xs">
-      {/* Document Upload & Paste */}
+    <div className="h-full space-y-3.5 overflow-y-auto px-3.5 py-3 text-xs">
+      {/* Personal Documents & 1-Click Upload */}
       <section className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
         <div className="mb-2 flex items-center justify-between">
           <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
             <FileText className="h-3.5 w-3.5 text-sky-400" />
-            Local Resume, JD & Project Knowledge Base
+            Your Resume, Job Description & Project Notes
           </h3>
-          <span className="text-[10px] text-slate-400">PDF · DOCX · MD · TXT</span>
+          <span className="text-[10px] text-slate-400">
+            PDF (OCR) · DOCX · XLSX · CSV · Images · MD · TXT
+          </span>
         </div>
 
-        <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
-          {(['resume', 'jd', 'project'] as DocumentKind[]).map((k) => (
-            <button
-              key={k}
-              onClick={() => setUploadKind(k)}
-              className={`rounded-md px-2.5 py-1 text-[11px] font-semibold uppercase ${
-                uploadKind === k
-                  ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
-                  : 'bg-white/5 text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {k === 'jd' ? 'Job Description' : k}
-            </button>
-          ))}
+        {/* 1-Click Direct Upload Buttons */}
+        <div className="grid grid-cols-3 gap-1.5">
           <button
             disabled={busy}
-            onClick={() => void handleUploadFiles(uploadKind)}
-            className="ml-auto flex items-center gap-1.5 rounded-md bg-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35 disabled:opacity-50"
+            onClick={() => void handleUploadFiles('resume')}
+            className="flex flex-col items-center gap-0.5 rounded-lg border border-sky-400/30 bg-sky-500/15 px-2 py-2 text-center hover:bg-sky-500/25 disabled:opacity-50"
           >
-            <FolderOpen className="h-3.5 w-3.5" />
-            Upload {uploadKind.toUpperCase()} File
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-sky-100">
+              <FolderOpen className="h-3.5 w-3.5" /> + Resume
+            </span>
+            <span className="text-[9.5px] text-sky-200/75">
+              {resumeCount > 0 ? `${resumeCount} added` : 'PDF or DOCX'}
+            </span>
+          </button>
+
+          <button
+            disabled={busy}
+            onClick={() => void handleUploadFiles('jd')}
+            className="flex flex-col items-center gap-0.5 rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2 py-2 text-center hover:bg-emerald-500/25 disabled:opacity-50"
+          >
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-100">
+              <FolderOpen className="h-3.5 w-3.5" /> + Job Desc
+            </span>
+            <span className="text-[9.5px] text-emerald-200/75">
+              {jdCount > 0 ? `${jdCount} added` : 'Optional'}
+            </span>
+          </button>
+
+          <button
+            disabled={busy}
+            onClick={() => void handleUploadFiles('project')}
+            className="flex flex-col items-center gap-0.5 rounded-lg border border-indigo-400/30 bg-indigo-500/15 px-2 py-2 text-center hover:bg-indigo-500/25 disabled:opacity-50"
+          >
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-indigo-100">
+              <FolderOpen className="h-3.5 w-3.5" /> + Projects
+            </span>
+            <span className="text-[9.5px] text-indigo-200/75">
+              {projectCount > 0 ? `${projectCount} added` : 'Notes / MD'}
+            </span>
           </button>
         </div>
 
-        {/* Paste Text Box */}
-        <div className="space-y-1.5 rounded-lg border border-white/10 bg-slate-950/60 p-2">
-          <input
-            type="text"
-            value={pasteName}
-            onChange={(e) => setPasteName(e.target.value)}
-            placeholder={`Title (e.g. Stripe Backend JD, Distributed Cache Project)`}
-            className="w-full rounded border border-white/10 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-400/50"
-          />
-          <textarea
-            rows={3}
-            value={pasteText}
-            onChange={(e) => setPasteText(e.target.value)}
-            placeholder="Or paste Resume / Job Description / Architecture Notes directly..."
-            className="w-full rounded border border-white/10 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-sky-400/50"
-          />
-          <div className="flex justify-end">
-            <button
-              disabled={busy || !pasteText.trim()}
-              onClick={() => void handleSavePastedText()}
-              className="flex items-center gap-1 rounded bg-sky-500/25 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/40 disabled:opacity-40"
-            >
-              <Plus className="h-3 w-3" /> Index Pasted Text
-            </button>
-          </div>
+        {/* Toggleable Paste Text Drawer */}
+        <div className="mt-2.5">
+          <button
+            onClick={() => setShowPasteBox((v) => !v)}
+            className="flex items-center gap-1 text-[11px] font-medium text-sky-300 hover:text-sky-200"
+          >
+            {showPasteBox ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+            Paste Resume / Job Description Text Instead
+          </button>
+
+          {showPasteBox && (
+            <div className="mt-2 space-y-1.5 rounded-lg border border-white/10 bg-slate-950/60 p-2.5">
+              <div className="flex flex-wrap gap-1">
+                {(['resume', 'jd', 'project'] as DocumentKind[]).map((k) => (
+                  <button
+                    key={k}
+                    onClick={() => setUploadKind(k)}
+                    className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                      uploadKind === k
+                        ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40'
+                        : 'bg-white/5 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {k === 'jd' ? 'Job Description' : k}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={pasteName}
+                onChange={(e) => setPasteName(e.target.value)}
+                placeholder="Label (e.g. Stripe Senior Backend JD)"
+                className="w-full rounded border border-white/10 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-400/50"
+              />
+              <textarea
+                rows={3}
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                placeholder="Paste resume summary, job posting, or project architecture details..."
+                className="w-full rounded border border-white/10 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-sky-400/50"
+              />
+              <div className="flex justify-end">
+                <button
+                  disabled={busy || !pasteText.trim()}
+                  onClick={() => void handleSavePastedText()}
+                  className="flex items-center gap-1 rounded bg-sky-500/25 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/40 disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3" /> Save Pasted Context
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Indexed Documents List */}
         <div className="mt-2.5 space-y-1.5">
           {documents.length === 0 ? (
-            <p className="text-[11px] text-slate-400">
-              No personal documents indexed yet.
+            <p className="rounded-lg border border-dashed border-white/10 bg-slate-950/40 px-3 py-2 text-[11px] text-slate-400">
+              Upload your resume or job description so AI answers sound like your real experience. Everything stays 100% local on your PC.
             </p>
           ) : (
             documents.map((doc) => (
@@ -187,7 +254,7 @@ export const ContextHub: React.FC = () => {
                       {doc.name}
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      {doc.chunkCount} chunks · {Math.round(doc.charCount / 100) / 10}k chars
+                      {doc.chunkCount} sections · {Math.round(doc.charCount / 100) / 10}k chars
                     </span>
                   </div>
                   <p className="mt-1 line-clamp-2 text-[10.5px] text-slate-400">
@@ -205,57 +272,68 @@ export const ContextHub: React.FC = () => {
             ))
           )}
         </div>
-      </section>
 
-      {/* Local RAG Retrieval Tester */}
-      <section className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-        <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-100">
-          <Search className="h-3.5 w-3.5 text-emerald-400" />
-          BM25 / TF-IDF Retrieval Inspector
-        </h3>
-        <div className="flex gap-1.5">
-          <input
-            type="text"
-            value={ragQuery}
-            onChange={(e) => setRagQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void handleTestRag()
-            }}
-            placeholder="Test query (e.g. distributed caching, leadership conflict)..."
-            className="flex-1 rounded border border-white/15 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-100 outline-none"
-          />
-          <button
-            onClick={() => void handleTestRag()}
-            className="rounded bg-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35"
-          >
-            Retrieve
-          </button>
-        </div>
-        {ragHits.length > 0 && (
-          <div className="mt-2 space-y-1.5">
-            {ragHits.map((hit) => (
-              <div
-                key={hit.chunkId}
-                className="rounded border border-white/10 bg-slate-950/70 p-2 text-[11px]"
-              >
-                <div className="mb-0.5 flex justify-between text-[10px] text-sky-300">
-                  <span>
-                    [{hit.kind.toUpperCase()}] {hit.docName}
-                  </span>
-                  <span className="font-mono">score {hit.score}</span>
+        {/* Collapsible Retrieval Tester */}
+        {documents.length > 0 && (
+          <div className="mt-2.5 border-t border-white/10 pt-2">
+            <button
+              onClick={() => setShowRagInspector((v) => !v)}
+              className="flex items-center gap-1 text-[10.5px] text-slate-400 hover:text-slate-200"
+            >
+              {showRagInspector ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+              <Search className="h-3 w-3 text-emerald-400" />
+              Advanced: Test Which Resume Sections Match a Topic
+            </button>
+
+            {showRagInspector && (
+              <div className="mt-2 space-y-1.5">
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={ragQuery}
+                    onChange={(e) => setRagQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleTestRag()
+                    }}
+                    placeholder="Test topic (e.g. Redis caching, leadership conflict)..."
+                    className="flex-1 rounded border border-white/15 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-100 outline-none"
+                  />
+                  <button
+                    onClick={() => void handleTestRag()}
+                    className="rounded bg-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35"
+                  >
+                    Search
+                  </button>
                 </div>
-                <p className="line-clamp-3 text-slate-300">{hit.text}</p>
+                {ragHits.map((hit) => (
+                  <div
+                    key={hit.chunkId}
+                    className="rounded border border-white/10 bg-slate-950/70 p-2 text-[11px]"
+                  >
+                    <div className="mb-0.5 flex justify-between text-[10px] text-sky-300">
+                      <span>
+                        [{hit.kind.toUpperCase()}] {hit.docName}
+                      </span>
+                      <span className="font-mono">score {hit.score}</span>
+                    </div>
+                    <p className="line-clamp-3 text-slate-300">{hit.text}</p>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
         )}
       </section>
 
-      {/* Persona & Instructions */}
+      {/* Persona & Speaking Style */}
       <section className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
         <h3 className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-slate-100">
           <UserCog className="h-3.5 w-3.5 text-amber-400" />
-          Persona & Coding Preferences
+          Answer Style & Coding Language
         </h3>
         <div className="grid grid-cols-2 gap-2">
           <div>
@@ -293,7 +371,7 @@ export const ContextHub: React.FC = () => {
             />
           </div>
           <div className="col-span-2">
-            <label className="mb-1 block text-[10px] text-slate-400">Target Role</label>
+            <label className="mb-1 block text-[10px] text-slate-400">Target Job Title</label>
             <input
               type="text"
               value={personaDraft.targetRole}
@@ -305,7 +383,7 @@ export const ContextHub: React.FC = () => {
           </div>
           <div className="col-span-2">
             <label className="mb-1 block text-[10px] text-slate-400">
-              Tone & Cadence Instructions
+              Speaking Style Instructions
             </label>
             <textarea
               rows={2}
@@ -318,7 +396,7 @@ export const ContextHub: React.FC = () => {
           </div>
           <div className="col-span-2">
             <label className="mb-1 block text-[10px] text-slate-400">
-              Words / Phrases to Avoid
+              Words to Avoid
             </label>
             <input
               type="text"
@@ -332,10 +410,10 @@ export const ContextHub: React.FC = () => {
           <div className="col-span-2 flex items-center justify-between rounded border border-white/10 bg-slate-950/60 px-2.5 py-1.5">
             <div>
               <div className="text-[11px] font-medium text-slate-200">
-                Optional Ollama Vector Embeddings Boost
+                Optional Local Ollama Vector Search Boost
               </div>
               <div className="text-[10px] text-slate-400">
-                Requires local Ollama model (e.g. nomic-embed-text)
+                Only enable if Ollama is running with nomic-embed-text
               </div>
             </div>
             <input
@@ -360,7 +438,7 @@ export const ContextHub: React.FC = () => {
             onClick={() => void handleSavePersona()}
             className="rounded-md bg-sky-500/25 px-3 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/40"
           >
-            Save Persona Settings
+            Save Style Preferences
           </button>
         </div>
       </section>

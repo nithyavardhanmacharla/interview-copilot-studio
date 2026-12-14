@@ -158,6 +158,20 @@ export function useDualAudio(): {
   const isListeningRef = useRef(false)
   const isStartingRef = useRef(false)
   const lastLiveKeyRef = useRef('')
+  const activeMicDeviceRef = useRef<string>('default')
+  const channelSyncQueueRef = useRef<Promise<void>>(Promise.resolve())
+
+  const stopWebSpeech = useCallback(() => {
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop()
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null
+    }
+    useAppStore.getState().setInterim('user', '')
+  }, [])
 
   const stopListening = useCallback(async () => {
     isListeningRef.current = false
@@ -182,17 +196,9 @@ export function useDualAudio(): {
     }
     channelsRef.current = []
 
-    if (speechRecRef.current) {
-      try {
-        speechRecRef.current.stop()
-      } catch {
-        // ignore
-      }
-      speechRecRef.current = null
-    }
-
+    stopWebSpeech()
     await window.copilotApi.stopLiveSttStream().catch(() => {})
-  }, [])
+  }, [stopWebSpeech])
 
   const handleUtteranceTranscript = useCallback(
     async (
@@ -277,7 +283,8 @@ export function useDualAudio(): {
           st.setInterim(speaker, '')
           return
         }
-        if (durationMs < 220) {
+        const minSpeechMs = Math.max(120, st.settings.audio.minSpeechDurationMs ?? 350)
+        if (durationMs < minSpeechMs) {
           st.setInterim(speaker, '')
           return
         }
@@ -546,6 +553,153 @@ export function useDualAudio(): {
     [handleUtteranceTranscript]
   )
 
+  const stopChannel = useCallback(async (speaker: SpeakerRole) => {
+    const remaining: ChannelPipeline[] = []
+    const toStop: ChannelPipeline[] = []
+    for (const ch of channelsRef.current) {
+      if (ch.speaker === speaker) toStop.push(ch)
+      else remaining.push(ch)
+    }
+    channelsRef.current = remaining
+
+    for (const ch of toStop) {
+      try {
+        ch.cleanup()
+        ch.stream.getTracks().forEach((t) => t.stop())
+        await ch.ctx.close().catch(() => {})
+      } catch {
+        // ignore
+      }
+    }
+
+    useAppStore.getState().setInterim(speaker, '')
+    useAppStore.getState().setAudioLevels(
+      speaker === 'interviewer'
+        ? { interviewerDb: -60, interviewerSpeaking: false }
+        : { userDb: -60, userSpeaking: false }
+    )
+    await window.copilotApi.stopLiveSttStream(speaker).catch(() => {})
+  }, [])
+
+  const startSystemChannel = useCallback(async (): Promise<string | null> => {
+    if (channelsRef.current.some((c) => c.speaker === 'interviewer')) return null
+    try {
+      const sysStream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: true
+      })
+      if (!isListeningRef.current || !useAppStore.getState().settings.audio.captureSystemAudio) {
+        sysStream.getTracks().forEach((t) => t.stop())
+        return null
+      }
+      sysStream.getVideoTracks().forEach((t) => t.stop())
+      const audioTracks = sysStream.getAudioTracks()
+      if (audioTracks.length > 0) {
+        await attachAudioChannel('interviewer', new MediaStream(audioTracks))
+        return null
+      }
+      return 'System audio loopback returned no audio tracks.'
+    } catch (err) {
+      return `System audio capture failed: ${err instanceof Error ? err.message : String(err)}`
+    }
+  }, [attachAudioChannel])
+
+  const startMicChannel = useCallback(
+    async (micDeviceId: string): Promise<string | null> => {
+      if (channelsRef.current.some((c) => c.speaker === 'user')) return null
+      try {
+        let micStream: MediaStream
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio:
+              micDeviceId && micDeviceId !== 'default'
+                ? {
+                    deviceId: { exact: micDeviceId },
+                    echoCancellation: true,
+                    noiseSuppression: true
+                  }
+                : {
+                    echoCancellation: true,
+                    noiseSuppression: true
+                  }
+          })
+        } catch (exactErr) {
+          if (micDeviceId && micDeviceId !== 'default') {
+            micStream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true
+              }
+            })
+          } else {
+            throw exactErr
+          }
+        }
+        if (!isListeningRef.current || !useAppStore.getState().settings.audio.captureMicrophone) {
+          micStream.getTracks().forEach((t) => t.stop())
+          return null
+        }
+        activeMicDeviceRef.current = micDeviceId || 'default'
+        await attachAudioChannel('user', micStream)
+        return null
+      } catch (err) {
+        return `Microphone capture failed: ${err instanceof Error ? err.message : String(err)}`
+      }
+    },
+    [attachAudioChannel]
+  )
+
+  const startWebSpeechIfNeeded = useCallback((): string | null => {
+    if (speechRecRef.current) return null
+    const stt = useAppStore.getState().settings.stt
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRec) {
+      return 'Web Speech API is unavailable in this Electron build. Choose Groq, Gemini, OpenAI, Deepgram, or Local Whisper.'
+    }
+    const rec = new SpeechRec()
+    rec.continuous = true
+    rec.interimResults = true
+    rec.lang = stt.language || 'en-US'
+    rec.onresult = (event) => {
+      let interim = ''
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i]
+        const text = res[0]?.transcript ?? ''
+        if (res.isFinal) {
+          void handleUtteranceTranscript('user', text, 0)
+        } else {
+          interim += text
+        }
+      }
+      useAppStore.getState().setInterim('user', interim)
+    }
+    rec.onerror = (ev) => {
+      if (ev.error !== 'no-speech') {
+        useAppStore.getState().setStatusNotice({
+          type: 'error',
+          text: `Web Speech error: ${ev.error}`
+        })
+      }
+    }
+    rec.onend = () => {
+      const curState = useAppStore.getState()
+      if (
+        isListeningRef.current &&
+        curState.settings.stt.provider === 'web-speech' &&
+        curState.settings.audio.captureMicrophone
+      ) {
+        try {
+          rec.start()
+        } catch {
+          // ignore
+        }
+      }
+    }
+    rec.start()
+    speechRecRef.current = rec
+    return null
+  }, [handleUtteranceTranscript])
+
   const startListening = useCallback(async () => {
     if (isListeningRef.current || isStartingRef.current) return
     isStartingRef.current = true
@@ -572,106 +726,21 @@ export function useDualAudio(): {
     const errors: string[] = []
 
     try {
-      // Channel A: System Audio Loopback (Interviewer)
       if (audio.captureSystemAudio) {
-        try {
-          const sysStream = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: true
-          })
-          sysStream.getVideoTracks().forEach((t) => t.stop())
-          const audioTracks = sysStream.getAudioTracks()
-          if (audioTracks.length > 0) {
-            await attachAudioChannel('interviewer', new MediaStream(audioTracks))
-          } else {
-            errors.push('System audio loopback returned no audio tracks.')
-          }
-        } catch (err) {
-          errors.push(`System audio capture failed: ${err instanceof Error ? err.message : String(err)}`)
-        }
+        const err = await startSystemChannel()
+        if (err) errors.push(err)
       }
 
-      // Channel B: Microphone (User)
       if (audio.captureMicrophone) {
-        try {
-          let micStream: MediaStream
-          try {
-            micStream = await navigator.mediaDevices.getUserMedia({
-              audio:
-                audio.micDeviceId && audio.micDeviceId !== 'default'
-                  ? {
-                      deviceId: { exact: audio.micDeviceId },
-                      echoCancellation: true,
-                      noiseSuppression: true
-                    }
-                  : {
-                      echoCancellation: true,
-                      noiseSuppression: true
-                    }
-            })
-          } catch (exactErr) {
-            if (audio.micDeviceId && audio.micDeviceId !== 'default') {
-              micStream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                  echoCancellation: true,
-                  noiseSuppression: true
-                }
-              })
-            } else {
-              throw exactErr
-            }
-          }
-          await attachAudioChannel('user', micStream)
-        } catch (err) {
-          errors.push(`Microphone capture failed: ${err instanceof Error ? err.message : String(err)}`)
-        }
+        const err = await startMicChannel(audio.micDeviceId)
+        if (err) errors.push(err)
       }
 
-      // Zero-key Browser Web Speech fallback for mic testing
-      if (stt.provider === 'web-speech') {
-        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
-        if (SpeechRec) {
-          const rec = new SpeechRec()
-          rec.continuous = true
-          rec.interimResults = true
-          rec.lang = stt.language || 'en-US'
-          rec.onresult = (event) => {
-            let interim = ''
-            for (let i = event.resultIndex; i < event.results.length; i++) {
-              const res = event.results[i]
-              const text = res[0]?.transcript ?? ''
-              if (res.isFinal) {
-                void handleUtteranceTranscript('user', text, 0)
-              } else {
-                interim += text
-              }
-            }
-            useAppStore.getState().setInterim('user', interim)
-          }
-          rec.onerror = (ev) => {
-            if (ev.error !== 'no-speech') {
-              useAppStore.getState().setStatusNotice({
-                type: 'error',
-                text: `Web Speech error: ${ev.error}`
-              })
-            }
-          }
-          rec.onend = () => {
-            if (isListeningRef.current && useAppStore.getState().settings.stt.provider === 'web-speech') {
-              try {
-                rec.start()
-              } catch {
-                // ignore
-              }
-            }
-          }
-          rec.start()
-          speechRecRef.current = rec
-        } else {
-          errors.push(
-            'Web Speech API is unavailable in this Electron build. Choose Groq, Gemini, OpenAI, Deepgram, or Local Whisper.'
-          )
-        }
+      if (stt.provider === 'web-speech' && audio.captureMicrophone) {
+        const err = startWebSpeechIfNeeded()
+        if (err) errors.push(err)
+      } else if (stt.provider === 'web-speech' && !audio.captureMicrophone) {
+        errors.push('Web Speech fallback only supports Microphone input. Select Mic/Both or choose another STT engine for System Audio.')
       }
 
       if (channelsRef.current.length === 0 && !speechRecRef.current) {
@@ -695,7 +764,7 @@ export function useDualAudio(): {
     } finally {
       isStartingRef.current = false
     }
-  }, [attachAudioChannel, handleUtteranceTranscript, stopListening])
+  }, [startMicChannel, startSystemChannel, startWebSpeechIfNeeded, stopListening])
 
   const toggleListening = useCallback(async () => {
     if (isListeningRef.current) {
@@ -704,6 +773,63 @@ export function useDualAudio(): {
       await startListening()
     }
   }, [startListening, stopListening])
+
+  // Live hot-switching when user toggles System Only / Mic Only / Both (or Mic device) while listening
+  useEffect(() => {
+    if (!isListening || isStartingRef.current) return
+
+    channelSyncQueueRef.current = channelSyncQueueRef.current.then(async () => {
+      if (!isListeningRef.current || isStartingRef.current) return
+      const { audio, stt } = useAppStore.getState().settings
+      const errors: string[] = []
+
+      const hasSys = channelsRef.current.some((c) => c.speaker === 'interviewer')
+      if (audio.captureSystemAudio && !hasSys) {
+        const err = await startSystemChannel()
+        if (err) errors.push(err)
+      } else if (!audio.captureSystemAudio && hasSys) {
+        await stopChannel('interviewer')
+      }
+
+      const hasMic = channelsRef.current.some((c) => c.speaker === 'user')
+      const micDeviceChanged =
+        hasMic && activeMicDeviceRef.current !== (audio.micDeviceId || 'default')
+      if (audio.captureMicrophone && (!hasMic || micDeviceChanged)) {
+        if (micDeviceChanged) await stopChannel('user')
+        const err = await startMicChannel(audio.micDeviceId)
+        if (err) errors.push(err)
+      } else if (!audio.captureMicrophone && hasMic) {
+        await stopChannel('user')
+      }
+
+      if (stt.provider === 'web-speech') {
+        if (audio.captureMicrophone && !speechRecRef.current) {
+          const err = startWebSpeechIfNeeded()
+          if (err) errors.push(err)
+        } else if (!audio.captureMicrophone && speechRecRef.current) {
+          stopWebSpeech()
+        }
+      }
+
+      if (errors.length > 0) {
+        useAppStore.getState().setStatusNotice({
+          type: 'error',
+          text: errors.join(' | ')
+        })
+      }
+    })
+  }, [
+    isListening,
+    settings.audio.captureSystemAudio,
+    settings.audio.captureMicrophone,
+    settings.audio.micDeviceId,
+    settings.stt.provider,
+    startMicChannel,
+    startSystemChannel,
+    startWebSpeechIfNeeded,
+    stopChannel,
+    stopWebSpeech
+  ])
 
   useEffect(() => {
     const liveKey = `${settings.stt.provider}|${settings.stt.geminiLiveModel}|${settings.stt.deepgramModel}|${settings.stt.language}`

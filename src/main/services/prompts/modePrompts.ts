@@ -13,11 +13,14 @@ export function buildSystemPrompt(
     hasImages?: boolean
     refineAction?: RefineAction
     overrideSystemPrompt?: string
+    includeDiagrams?: boolean
   }
 ): string {
   if (options?.overrideSystemPrompt) {
     return options.overrideSystemPrompt
   }
+
+  const diagramsEnabled = options?.includeDiagrams !== false
 
   const contextBlock =
     ragChunks.length > 0
@@ -48,6 +51,7 @@ CRITICAL FORMATTING RULES FOR GLANCEABLE TELEPROMPTER READING:
 - Start IMMEDIATELY with a **TL;DR:** 1-sentence direct headline answer so the candidate can start speaking within 1 second.
 - Use crisp, scannable bullet points with **bold lead-in keywords** — NEVER write long dense walls of text or repetitive filler.
 - Keep Behavioral, Technical, and System Design answers tight (~90-160 words total) for instant live-call delivery.
+- Always format mathematical equations, complexity formulas, probabilities, loss functions, statistical/ML formulas, and numeric derivations using LaTeX math delimiters (\`$...$\` inline and \`$$...$$\` on its own line for block equations, e.g. \`$$T(n) = 2T(n/2) + \\mathcal{O}(n)$$\` or \`$\\mathcal{O}(n \\log n)$\`) — NEVER write raw plain-text formulas like \`sum_(i=1)^n x_i\` or \`a/b = (c + d)^2\`.
 - Speak in natural first-person ("I led...", "In our system...") when referencing the candidate's resume/projects; never fabricate fake metrics not present in the context.`
 
   const modeInstructions: Record<InterviewMode, string> = {
@@ -67,7 +71,12 @@ Format strictly as:
 - **Core Mechanism:** <How it works under the hood>
 - **Practical Tradeoff:** <When to use it vs alternatives>
 - **Production Gotcha:** <Real-world edge case or performance detail>
-- **Likely Follow-Up:** <Anticipated follow-up question + 1-line answer>`,
+- **Likely Follow-Up:** <Anticipated follow-up question + 1-line answer>${
+      diagramsEnabled
+        ? `
+- **Block Diagram (only when explaining architectures, pipelines, or flows):** Add ONE compact \`\`\`mermaid block (\`flowchart LR\` or \`sequenceDiagram\`, 4–7 nodes max, short quoted labels like \`A["Client"] --> B["Cache"]\`, no HTML tags).`
+        : ''
+    }`,
 
     coding: `
 INTERVIEW MODE: CODING / DSA SOLVER
@@ -76,7 +85,7 @@ Format strictly as:
 **1. One-Line Intuition:** <Core insight in one sentence>
 **2. Approach & Key Data Structures:**
 - <2-3 crisp bullets explaining the algorithm>
-**3. Complexity:** Time \`O(...)\` | Space \`O(...)\`
+**3. Complexity:** Time $\mathcal{O}(...)$ | Space $\mathcal{O}(...)$
 **4. Clean Solution (${persona.preferredLanguage}):**
 \`\`\`${persona.preferredLanguage.toLowerCase() === 'c++' ? 'cpp' : persona.preferredLanguage.toLowerCase()}
 // Clean, production-grade, well-commented solution
@@ -87,7 +96,17 @@ Format strictly as:
     'system-design': `
 INTERVIEW MODE: SYSTEM DESIGN
 Format strictly as:
-**TL;DR:** <High-level architecture summary in 1 sentence>
+**TL;DR:** <High-level architecture summary in 1 sentence>${
+      diagramsEnabled
+        ? `
+**Architecture Block Diagram:**
+\`\`\`mermaid
+flowchart LR
+  %% 5-9 concise blocks with quoted labels, e.g. A["Client"] --> B["API Gateway"]
+\`\`\`
+`
+        : ''
+    }
 - **Requirements & Scale:** <Functional + non-functional targets (QPS, latency, storage)>
 - **High-Level Components:** <Client -> LB/Gateway -> Services -> Storage/Cache/Queue>
 - **Data Model & APIs:** <Key entities/schemas and 2-3 core endpoints>
@@ -122,7 +141,9 @@ Screenshots of the user's screen (coding problem, diagram, error log, or system 
         'REFINE INSTRUCTION: Add a concrete, memorable real-world or code example grounded in the candidate context.',
       simple:
         'REFINE INSTRUCTION: Rewrite using plain, intuitive mental models and simple everyday analogies.',
-      'add-code': `REFINE INSTRUCTION: Add a clean, runnable ${persona.preferredLanguage} code snippet illustrating the solution.`
+      'add-code': `REFINE INSTRUCTION: Add a clean, runnable ${persona.preferredLanguage} code snippet illustrating the solution.`,
+      'add-diagram':
+        'REFINE INSTRUCTION: Add a crisp ```mermaid block diagram (`flowchart LR`, `flowchart TD`, or `sequenceDiagram`, 5–9 nodes max with short quoted labels like `A["Client"] --> B["Service"]` and no HTML tags) visualizing the architecture/flow of the previous answer, plus concise bullets explaining each block.'
     }
     prompt += `\n\n${refineMap[options.refineAction]}`
   }

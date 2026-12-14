@@ -1,4 +1,57 @@
-import type { AppSettings, HotkeyAction, LLMProviderId, STTProviderId } from './types'
+import type {
+  AppSettings,
+  AudioCaptureMode,
+  AudioSettings,
+  HotkeyAction,
+  LLMProviderId,
+  STTProviderId
+} from './types'
+
+export const AUDIO_CAPTURE_MODES: {
+  id: AudioCaptureMode
+  label: string
+  shortLabel: string
+  description: string
+}[] = [
+  {
+    id: 'system',
+    label: 'System Only',
+    shortLabel: 'Sys',
+    description: 'Capture only system audio [Interviewer]'
+  },
+  {
+    id: 'mic',
+    label: 'Mic Only',
+    shortLabel: 'Mic',
+    description: 'Capture only your microphone [You]'
+  },
+  {
+    id: 'both',
+    label: 'Both',
+    shortLabel: 'Both',
+    description: 'Capture both system audio [Interviewer] and microphone [You]'
+  }
+]
+
+export function getAudioCaptureMode(
+  audio: Pick<AudioSettings, 'captureSystemAudio' | 'captureMicrophone'>
+): AudioCaptureMode {
+  if (audio.captureSystemAudio && audio.captureMicrophone) return 'both'
+  if (audio.captureSystemAudio) return 'system'
+  if (audio.captureMicrophone) return 'mic'
+  return 'both'
+}
+
+export function applyAudioCaptureMode(
+  audio: AudioSettings,
+  mode: AudioCaptureMode
+): AudioSettings {
+  return {
+    ...audio,
+    captureSystemAudio: mode === 'system' || mode === 'both',
+    captureMicrophone: mode === 'mic' || mode === 'both'
+  }
+}
 
 export const DEFAULT_HOTKEYS: Record<HotkeyAction, string> = {
   toggleOverlay: 'CommandOrControl+Shift+H',
@@ -235,6 +288,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     captureMicrophone: true,
     vadThresholdDb: -45,
     silenceDurationMs: 950,
+    minSpeechDurationMs: 350,
     maxChunkDurationMs: 8000,
     autoTriggerAnswer: true,
     autoQuestionLlmCheck: false
@@ -249,12 +303,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     geminiLiveModel: 'gemini-3.5-transcribe-live',
     localWhisperUrl: 'http://localhost:8000/v1/audio/transcriptions',
     localWhisperModel: 'Systran/faster-whisper-small',
-    autoFallback: true
+    autoFallback: true,
+    enableDiarization: true
   },
   llm: {
     provider: 'gemini',
     models: {
-      gemini: 'gemini-4-hydrogen',
+      gemini: 'gemini-3.5-flash-lite',
       groq: 'llama-3.3-70b-versatile',
       openai: 'gpt-4o-mini',
       anthropic: 'claude-3-7-sonnet-latest',
@@ -263,9 +318,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     },
     ollamaBaseUrl: 'http://localhost:11434',
     openrouterCustomModel: 'anthropic/claude-3.7-sonnet',
-    geminiThinkingLevel: 'low',
+    geminiThinkingLevel: 'minimal',
     temperature: 0.3,
-    maxTokens: 1400,
+    maxTokens: 1100,
     autoFallback: true
   },
   persona: {
@@ -286,7 +341,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
     contentProtection: true,
     stealthTrayHidden: false,
     autoPassiveOnListen: false,
-    companionPort: 45812
+    companionPort: 45812,
+    incognitoMode: false,
+    captureResolution: 'fast',
+    maxScreenshotQueue: 8,
+    targetDisplayId: 'active',
+    includeDiagrams: true
   },
   hotkeys: { ...DEFAULT_HOTKEYS }
 }

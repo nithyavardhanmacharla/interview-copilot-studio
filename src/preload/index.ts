@@ -4,10 +4,14 @@ import type {
   ApiKeysPayload,
   ApiKeyStatus,
   AppSettings,
+  CodeRunRequest,
+  CodeRunResult,
+  CompanionRemoteCommand,
   CompanionSnapshot,
   CompanionStatus,
   ContextDocument,
   DeepgramStreamEvent,
+  DisplayInfo,
   DocumentKind,
   HotkeyAction,
   HotkeyStatus,
@@ -16,6 +20,7 @@ import type {
   LiveTranscriptEvent,
   LLMStreamEvent,
   LLMStreamRequest,
+  OfflineReadinessResult,
   RagRetrievedChunk,
   ScreenCaptureResult,
   SelfCaptureProofResult,
@@ -23,7 +28,8 @@ import type {
   SpeakerRole,
   StealthStatus,
   STTTranscribeRequest,
-  STTTranscribeResult
+  STTTranscribeResult,
+  UpdateCheckResult
 } from '../shared/types'
 
 const api = {
@@ -40,6 +46,13 @@ const api = {
     ipcRenderer.invoke('storage:save-session', session),
   deleteSession: (sessionId: string): Promise<InterviewSession[]> =>
     ipcRenderer.invoke('storage:delete-session', sessionId),
+  wipeAllLocalData: (
+    includeKeys = false
+  ): Promise<{
+    docs: ContextDocument[]
+    sessions: InterviewSession[]
+    keyStatuses: ApiKeyStatus[]
+  }> => ipcRenderer.invoke('storage:wipe-all', includeKeys),
   exportSessionMarkdown: (
     defaultFilename: string,
     content: string
@@ -47,8 +60,9 @@ const api = {
     ipcRenderer.invoke('session:export-markdown', { defaultFilename, content }),
 
   // Screen Capture & Snipper
-  captureFullScreen: (): Promise<ScreenCaptureResult> =>
-    ipcRenderer.invoke('screen:capture-full'),
+  listDisplays: (): Promise<DisplayInfo[]> => ipcRenderer.invoke('screen:list-displays'),
+  captureFullScreen: (resolutionOverride?: 'fast' | 'crisp'): Promise<ScreenCaptureResult> =>
+    ipcRenderer.invoke('screen:capture-full', resolutionOverride),
   openSnipper: (): Promise<boolean> => ipcRenderer.invoke('screen:open-snipper'),
   submitSnipCrop: (dataUrl: string): Promise<boolean> =>
     ipcRenderer.invoke('snipper:submit-crop', dataUrl),
@@ -130,6 +144,13 @@ const api = {
   minimizeWindow: (): Promise<boolean> => ipcRenderer.invoke('window:minimize'),
   hideWindow: (): Promise<boolean> => ipcRenderer.invoke('window:hide'),
 
+  // Local Code Runner & App Checks
+  runCodeSnippet: (req: CodeRunRequest): Promise<CodeRunResult> =>
+    ipcRenderer.invoke('code:run-snippet', req),
+  checkForUpdates: (): Promise<UpdateCheckResult> => ipcRenderer.invoke('app:check-updates'),
+  checkOfflineReadiness: (): Promise<OfflineReadinessResult> =>
+    ipcRenderer.invoke('app:check-offline-readiness'),
+
   // Hotkeys
   getHotkeyStatuses: (): Promise<Record<HotkeyAction, HotkeyStatus>> =>
     ipcRenderer.invoke('hotkeys:get-statuses'),
@@ -209,6 +230,14 @@ const api = {
       cb(data)
     ipcRenderer.on('snipper:init', handler)
     return () => ipcRenderer.removeListener('snipper:init', handler)
+  },
+  onCompanionCommand: (cb: (cmd: CompanionRemoteCommand) => void): (() => void) => {
+    const handler = (
+      _ev: Electron.IpcRendererEvent,
+      data: CompanionRemoteCommand
+    ): void => cb(data)
+    ipcRenderer.on('companion:command', handler)
+    return () => ipcRenderer.removeListener('companion:command', handler)
   }
 }
 

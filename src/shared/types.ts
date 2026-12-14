@@ -1,6 +1,12 @@
 export type InterviewMode = 'behavioral' | 'technical' | 'coding' | 'system-design' | 'mock'
 
-export type RefineAction = 'shorter' | 'deeper' | 'example' | 'simple' | 'add-code'
+export type RefineAction =
+  | 'shorter'
+  | 'deeper'
+  | 'example'
+  | 'simple'
+  | 'add-code'
+  | 'add-diagram'
 
 export type ActiveTab = 'live' | 'transcript' | 'context' | 'mock' | 'history' | 'settings'
 
@@ -24,6 +30,8 @@ export type STTProviderId =
 export type ProgrammingLanguage = 'Python' | 'C++' | 'Java' | 'TypeScript' | 'C'
 
 export type SpeakerRole = 'interviewer' | 'user'
+
+export type AudioCaptureMode = 'system' | 'mic' | 'both'
 
 export type HotkeyAction =
   | 'toggleOverlay'
@@ -76,6 +84,7 @@ export interface AudioSettings {
   captureMicrophone: boolean
   vadThresholdDb: number // e.g., -45 dB
   silenceDurationMs: number // e.g., 1600 ms
+  minSpeechDurationMs: number // filter clicks/coughs shorter than this
   maxChunkDurationMs: number // e.g., 8000 ms
   autoTriggerAnswer: boolean
   autoQuestionLlmCheck: boolean
@@ -92,6 +101,7 @@ export interface STTSettings {
   localWhisperUrl: string
   localWhisperModel: string
   autoFallback: boolean
+  enableDiarization: boolean
 }
 
 export type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
@@ -126,6 +136,11 @@ export interface OverlaySettings {
   stealthTrayHidden: boolean
   autoPassiveOnListen: boolean
   companionPort: number
+  incognitoMode: boolean
+  captureResolution: 'fast' | 'crisp'
+  maxScreenshotQueue: number
+  targetDisplayId: string
+  includeDiagrams: boolean
 }
 
 export interface AppSettings {
@@ -140,6 +155,7 @@ export interface AppSettings {
 export interface TranscriptEntry {
   id: string
   speaker: SpeakerRole
+  speakerLabel?: string
   text: string
   timestamp: number
   isFinal: boolean
@@ -251,8 +267,9 @@ export interface LLMStreamRequest {
 
 export interface LLMStreamEvent {
   requestId: string
-  type: 'ttft' | 'delta' | 'done' | 'error'
+  type: 'status' | 'ttft' | 'delta' | 'done' | 'error'
   text?: string
+  statusText?: string
   ttftMs?: number
   totalMs?: number
   ragSources?: string[]
@@ -281,6 +298,7 @@ export interface STTTranscribeResult {
 
 export interface LiveTranscriptEvent {
   speaker: SpeakerRole
+  speakerLabel?: string
   text: string
   isFinal: boolean
   latencyMs: number
@@ -289,6 +307,72 @@ export interface LiveTranscriptEvent {
   fallbackNotice?: string
   fallbackToBatchProvider?: STTProviderId
   error?: string
+}
+
+export interface CompanionRemoteCommand {
+  action:
+    | 'ask'
+    | 'stop'
+    | 'clear'
+    | 'refine'
+    | 'mode'
+    | 'toggle-listen'
+    | 'snip'
+    | 'full-screen'
+  refineAction?: RefineAction
+  mode?: InterviewMode
+  question?: string
+}
+
+export interface DisplayInfo {
+  id: string
+  label: string
+  width: number
+  height: number
+  isPrimary: boolean
+  isCurrent: boolean
+}
+
+export interface CodeRunRequest {
+  language: string
+  code: string
+  stdin?: string
+}
+
+export interface CodeRunResult {
+  ok: boolean
+  stdout: string
+  stderr: string
+  exitCode: number | null
+  timedOut: boolean
+  durationMs: number
+  runtimeUsed: string
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion?: string
+  updateAvailable: boolean
+  releaseUrl?: string
+  releaseNotes?: string
+  error?: string
+}
+
+export interface OfflineReadinessResult {
+  ollama: {
+    reachable: boolean
+    baseUrl: string
+    models: string[]
+    visionModels: string[]
+    embeddingModels: string[]
+    error?: string
+  }
+  localWhisper: {
+    reachable: boolean
+    url: string
+    statusCode?: number
+    error?: string
+  }
 }
 
 export type DeepgramStreamEvent = LiveTranscriptEvent

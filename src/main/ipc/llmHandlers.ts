@@ -93,7 +93,8 @@ export function registerLlmHandlers(
     const systemPrompt = buildSystemPrompt(req.mode, settings.persona, ragChunks, {
       hasImages,
       refineAction: req.refineAction,
-      overrideSystemPrompt: req.overrideSystemPrompt
+      overrideSystemPrompt: req.overrideSystemPrompt,
+      includeDiagrams: settings.overlay.includeDiagrams
     })
 
     const messages: ChatTurn[] = []
@@ -141,6 +142,18 @@ export function registerLlmHandlers(
       resolvedLlm = await streamWithFailover({
         store,
         hasImages,
+        onAttempt: (info) => {
+          if (controller.signal.aborted) return
+          emitEvent({
+            requestId: req.requestId,
+            type: 'status',
+            provider: info.provider,
+            model: info.model,
+            statusText: info.isFallback
+              ? `Switching to ${info.provider}/${info.model}${info.reason ? ` (${info.reason})` : ''}...`
+              : `Waiting on ${info.provider}/${info.model}...`
+          })
+        },
         streamParams: {
           systemPrompt,
           messages,
@@ -229,34 +242,53 @@ export function registerLlmHandlers(
       const text = utterance.trim()
       if (!text) return false
 
-      // Fast heuristic check first
+      const words = text.split(/\s+/)
       const qRegex =
         /\?$|\b(what|why|how|when|where|which|who|tell me|walk me through|explain|describe|implement|design|compare|difference|have you|can you|could you|would you|do you)\b/i
+
+      // Immediate 0ms heuristic resolution for clear questions or short utterances
+      if (text.endsWith('?') && words.length >= 2) {
+        return true
+      }
+      if (qRegex.test(text) && words.length >= 4) {
+        return true
+      }
+      if (words.length < 4) {
+        return false
+      }
+
       const settings = store.getSettings()
       if (!settings.audio.autoQuestionLlmCheck) {
-        return qRegex.test(text) && text.split(/\s+/).length >= 4
+        return false
       }
 
       const providerId = settings.llm.provider
       const apiKey =
         providerId === 'ollama' ? undefined : store.getApiKey(providerId)
       if (!settings.llm.autoFallback && providerId !== 'ollama' && !apiKey) {
-        return qRegex.test(text) && text.split(/\s+/).length >= 4
+        return false
       }
+
+      const fastClassifierModel =
+        providerId === 'gemini' ? 'gemini-3.5-flash-lite' : undefined
 
       let verdict = ''
       try {
         await streamWithFailover({
           store,
-          maxAttempts: 3,
+          maxAttempts: 1,
+          includeCrossProvider: false,
+          includeOllamaFallback: false,
+          preferredModelOverride: fastClassifierModel,
+          ttftTimeoutMs: 1400,
           streamParams: {
             systemPrompt:
               'Reply ONLY with YES or NO. Does this interviewer utterance ask a question or prompt the candidate to answer/solve something?',
             messages: [{ role: 'user', content: text }],
             temperature: 0,
-            maxTokens: 16,
-            geminiThinkingLevel: 'low',
-            signal: AbortSignal.timeout(3000),
+            maxTokens: 8,
+            geminiThinkingLevel: 'minimal',
+            signal: AbortSignal.timeout(1800),
             onDelta: (d) => {
               verdict += d
             }
@@ -264,7 +296,7 @@ export function registerLlmHandlers(
         })
         return verdict.trim().toUpperCase().startsWith('YES')
       } catch {
-        return qRegex.test(text) && text.split(/\s+/).length >= 4
+        return qRegex.test(text) && words.length >= 4
       }
     }
   )

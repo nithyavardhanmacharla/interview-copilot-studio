@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Download, FileCheck, FolderOpen, Sparkles, Trash2 } from 'lucide-react'
+import { Download, FileCheck, FolderOpen, PlusCircle, Search, Sparkles, Trash2 } from 'lucide-react'
 import type { InterviewSession } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { MarkdownRenderer } from './MarkdownCodeBlock'
@@ -47,6 +47,8 @@ function formatSessionAsMarkdown(session: InterviewSession): string {
 export const HistoryView: React.FC = () => {
   const sessions = useAppStore((s) => s.sessions)
   const loadSession = useAppStore((s) => s.loadSession)
+  const startNewSession = useAppStore((s) => s.startNewSession)
+  const setActiveTab = useAppStore((s) => s.setActiveTab)
   const deleteSession = useAppStore((s) => s.deleteSession)
   const updateSessionDebrief = useAppStore((s) => s.updateSessionDebrief)
   const setStatusNotice = useAppStore((s) => s.setStatusNotice)
@@ -54,10 +56,17 @@ export const HistoryView: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(
     sessions[0]?.id ?? null
   )
+  const [searchQuery, setSearchQuery] = useState('')
   const [generatingDebrief, setGeneratingDebrief] = useState(false)
 
+  const filteredSessions = searchQuery.trim()
+    ? sessions.filter((s) =>
+        s.title.toLowerCase().includes(searchQuery.trim().toLowerCase())
+      )
+    : sessions
+
   const selected =
-    sessions.find((s) => s.id === selectedId) ?? sessions[0] ?? null
+    filteredSessions.find((s) => s.id === selectedId) ?? filteredSessions[0] ?? null
 
   const handleGenerateDebrief = async (session: InterviewSession): Promise<void> => {
     setGeneratingDebrief(true)
@@ -90,19 +99,44 @@ export const HistoryView: React.FC = () => {
 
   return (
     <div className="flex h-full flex-col overflow-hidden text-xs">
-      <div className="border-b border-white/10 bg-slate-900/50 px-3 py-2 font-semibold text-slate-200">
-        Saved Interview Sessions ({sessions.length})
+      <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-slate-900/50 px-3 py-2">
+        <span className="font-semibold text-slate-200">
+          Saved Sessions ({sessions.length})
+        </span>
+        <div className="flex items-center gap-1.5">
+          {sessions.length > 0 && (
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-2 h-3 w-3 text-slate-500" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter..."
+                className="w-32 rounded border border-white/15 bg-slate-950/90 py-0.5 pl-6 pr-2 text-[11px] text-slate-200 outline-none focus:border-sky-400/50"
+              />
+            </div>
+          )}
+          <button
+            onClick={() => {
+              startNewSession()
+              setActiveTab('live')
+            }}
+            className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 hover:bg-white/20"
+          >
+            <PlusCircle className="h-3 w-3" /> New Session
+          </button>
+        </div>
       </div>
 
       {sessions.length === 0 ? (
         <div className="py-12 text-center text-slate-400">
-          Sessions are auto-saved locally whenever you capture audio or generate answers.
+          Sessions are auto-saved locally whenever you record audio or ask AI questions.
         </div>
       ) : (
         <div className="flex flex-1 overflow-hidden">
           {/* Left list */}
           <div className="w-44 shrink-0 space-y-1 overflow-y-auto border-r border-white/10 p-2">
-            {sessions.map((sess) => {
+            {filteredSessions.map((sess) => {
               const active = selected?.id === sess.id
               return (
                 <div

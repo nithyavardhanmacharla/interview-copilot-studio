@@ -105,3 +105,19 @@ body,
   color: #cbd5e1;
   margin: 0.5rem 0;
 }
+
+/* KaTeX math formula styling in dark-glass overlay */
+.teleprompter-markdown .katex {
+  color: #f1f5f9;
+  font-size: 1.04em;
+}
+
+.teleprompter-markdown .katex-display {
+  margin: 0.65rem 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.65rem;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  background: rgba(15, 23, 42, 0.65);
+  overflow-x: auto;
+  overflow-y: hidden;
+}

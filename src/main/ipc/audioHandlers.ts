@@ -1,5 +1,5 @@
 import { BrowserWindow, desktopCapturer, ipcMain, screen, session } from 'electron'
-import type { ScreenCaptureResult } from '../../shared/types'
+import type { AppSettings, DisplayInfo, ScreenCaptureResult } from '../../shared/types'
 
 export function setupSystemAudioLoopback(): void {
   session.defaultSession.setDisplayMediaRequestHandler(
@@ -23,18 +23,48 @@ export function setupSystemAudioLoopback(): void {
   )
 }
 
-export async function captureActiveScreenDataUrl(
-  mainWin: BrowserWindow | null,
-  options?: { maxWidth?: number; format?: 'png' | 'jpeg' }
-): Promise<ScreenCaptureResult> {
+export function listConnectedDisplays(mainWin: BrowserWindow | null): DisplayInfo[] {
+  const all = screen.getAllDisplays()
+  const primaryId = String(screen.getPrimaryDisplay().id)
   const targetPoint =
     mainWin && !mainWin.isDestroyed()
       ? mainWin.getBounds()
       : screen.getCursorScreenPoint()
-  const display = screen.getDisplayNearestPoint({
-    x: targetPoint.x,
-    y: targetPoint.y
+  const currentId = String(screen.getDisplayNearestPoint(targetPoint).id)
+
+  return all.map((d, idx) => {
+    const id = String(d.id)
+    const isPrimary = id === primaryId
+    return {
+      id,
+      label: d.label?.trim() || `Display ${idx + 1}${isPrimary ? ' (Primary)' : ''}`,
+      width: Math.round(d.bounds.width),
+      height: Math.round(d.bounds.height),
+      isPrimary,
+      isCurrent: id === currentId
+    }
   })
+}
+
+export async function captureActiveScreenDataUrl(
+  mainWin: BrowserWindow | null,
+  options?: { maxWidth?: number; format?: 'png' | 'jpeg'; displayId?: string }
+): Promise<ScreenCaptureResult> {
+  const allDisplays = screen.getAllDisplays()
+  let display =
+    mainWin && !mainWin.isDestroyed()
+      ? screen.getDisplayNearestPoint(mainWin.getBounds())
+      : screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+
+  if (options?.displayId === 'cursor') {
+    display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+  } else if (
+    options?.displayId &&
+    options.displayId !== 'active'
+  ) {
+    const found = allDisplays.find((d) => String(d.id) === options.displayId)
+    if (found) display = found
+  }
 
   const rawWidth = Math.round(display.bounds.width * display.scaleFactor)
   const rawHeight = Math.round(display.bounds.height * display.scaleFactor)
@@ -59,7 +89,7 @@ export async function captureActiveScreenDataUrl(
   const dataUrl =
     format === 'png'
       ? `data:image/png;base64,${matched.thumbnail.toPNG().toString('base64')}`
-      : `data:image/jpeg;base64,${matched.thumbnail.toJPEG(78).toString('base64')}`
+      : `data:image/jpeg;base64,${matched.thumbnail.toJPEG(82).toString('base64')}`
 
   const thumbSize = matched.thumbnail.getSize()
   return {
@@ -72,12 +102,21 @@ export async function captureActiveScreenDataUrl(
 
 export function registerAudioAndScreenHandlers(options: {
   getMainWindow: () => BrowserWindow | null
+  getSettings: () => AppSettings
   openSnipper: () => Promise<void>
 }): void {
-  ipcMain.handle('screen:capture-full', async () => {
+  ipcMain.handle('screen:list-displays', () => {
+    return listConnectedDisplays(options.getMainWindow())
+  })
+
+  ipcMain.handle('screen:capture-full', async (_ev, resolutionOverride?: 'fast' | 'crisp') => {
+    const settings = options.getSettings()
+    const resMode = resolutionOverride ?? settings.overlay.captureResolution
+    const isCrisp = resMode === 'crisp'
     return captureActiveScreenDataUrl(options.getMainWindow(), {
-      maxWidth: 1280,
-      format: 'jpeg'
+      maxWidth: isCrisp ? 2560 : 1280,
+      format: isCrisp ? 'png' : 'jpeg',
+      displayId: settings.overlay.targetDisplayId
     })
   })
 

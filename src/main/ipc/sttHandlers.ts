@@ -250,6 +250,7 @@ export function registerSttHandlers(
       apiKey: store.getApiKey('deepgram'),
       model: candidate.model,
       language: settings.stt.language,
+      diarize: settings.stt.enableDiarization,
       onSuccess: () => sttCooldowns.markSuccess(cacheKey),
       onEvent: (ev) => emitLiveEvent(maybeEmitSwitchNotice(ev)),
       onReconnectNeeded: handleReconnectNeeded,
