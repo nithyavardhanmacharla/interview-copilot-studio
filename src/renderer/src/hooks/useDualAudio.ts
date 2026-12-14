@@ -1,0 +1,743 @@
+import { useCallback, useEffect, useRef } from 'react'
+import type { SpeakerRole, STTProviderId } from '../../../shared/types'
+import { useAppStore } from '../store/useAppStore'
+import type { SpeechRecognitionInstance } from '../env'
+
+const WORKLET_PROCESSOR_CODE = `
+class VadPcmProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.frameCount = 0;
+    this.sumSq = 0;
+    this.samples = 0;
+    this.pcmBuffer = [];
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0 || !input[0]) return true;
+    const chCount = input.length;
+    const frameLen = input[0].length;
+    for (let i = 0; i < frameLen; i++) {
+      let s = 0;
+      for (let c = 0; c < chCount; c++) {
+        s += input[c][i] || 0;
+      }
+      s /= chCount;
+      this.sumSq += s * s;
+      this.samples += 1;
+      this.pcmBuffer.push(s);
+    }
+    this.frameCount += 1;
+    // Post ~every 42ms (at 48kHz, 128 samples/quantum => ~16 quanta)
+    if (this.frameCount >= 16) {
+      const rms = Math.sqrt(this.sumSq / Math.max(1, this.samples));
+      const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5));
+      const chunk = new Float32Array(this.pcmBuffer);
+      this.port.postMessage({ rmsDb, pcm: chunk }, [chunk.buffer]);
+      this.frameCount = 0;
+      this.sumSq = 0;
+      this.samples = 0;
+      this.pcmBuffer = [];
+    }
+    return true;
+  }
+}
+registerProcessor('vad-pcm-processor', VadPcmProcessor);
+`
+
+const HALLUCINATION_SET = new Set([
+  'thank you.',
+  'thank you',
+  'thanks for watching.',
+  'thanks for watching',
+  'you',
+  'bye.',
+  'subtitle by',
+  'amara.org'
+])
+
+function downsampleTo16kInt16(
+  float32Samples: Float32Array,
+  inputSampleRate: number
+): Int16Array {
+  if (inputSampleRate === 16000) {
+    const out = new Int16Array(float32Samples.length)
+    for (let i = 0; i < float32Samples.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, float32Samples[i]))
+      out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff
+    }
+    return out
+  }
+
+  const ratio = inputSampleRate / 16000
+  const outLength = Math.max(1, Math.floor(float32Samples.length / ratio))
+  const result = new Int16Array(outLength)
+  let offsetResult = 0
+  let offsetBuffer = 0
+
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio)
+    let accum = 0
+    let count = 0
+    for (let i = offsetBuffer; i < nextOffsetBuffer && i < float32Samples.length; i++) {
+      accum += float32Samples[i]
+      count++
+    }
+    const sample = count > 0 ? accum / count : 0
+    const clamped = Math.max(-1, Math.min(1, sample))
+    result[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff
+    offsetResult++
+    offsetBuffer = nextOffsetBuffer
+  }
+  return result
+}
+
+function mergeFloatChunks(chunks: Float32Array[], totalLen?: number): Float32Array {
+  const len = totalLen ?? chunks.reduce((acc, c) => acc + c.length, 0)
+  const merged = new Float32Array(len)
+  let offset = 0
+  for (const c of chunks) {
+    merged.set(c, offset)
+    offset += c.length
+  }
+  return merged
+}
+
+function encodeWavFromFloatChunks(
+  chunks: Float32Array[],
+  inputSampleRate: number
+): ArrayBuffer {
+  const merged = mergeFloatChunks(chunks)
+
+  const pcm16 = downsampleTo16kInt16(merged, inputSampleRate)
+  const dataByteLength = pcm16.length * 2
+  const buffer = new ArrayBuffer(44 + dataByteLength)
+  const view = new DataView(buffer)
+
+  const writeStr = (off: number, str: string): void => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(off + i, str.charCodeAt(i))
+    }
+  }
+
+  writeStr(0, 'RIFF')
+  view.setUint32(4, 36 + dataByteLength, true)
+  writeStr(8, 'WAVE')
+  writeStr(12, 'fmt ')
+  view.setUint32(16, 16, true) // PCM chunk size
+  view.setUint16(20, 1, true) // PCM format
+  view.setUint16(22, 1, true) // mono
+  view.setUint32(24, 16000, true) // sample rate
+  view.setUint32(28, 16000 * 2, true) // byte rate
+  view.setUint16(32, 2, true) // block align
+  view.setUint16(34, 16, true) // bits per sample
+  writeStr(36, 'data')
+  view.setUint32(40, dataByteLength, true)
+
+  const outView = new Int16Array(buffer, 44)
+  outView.set(pcm16)
+  return buffer
+}
+
+interface ChannelPipeline {
+  speaker: SpeakerRole
+  stream: MediaStream
+  ctx: AudioContext
+  cleanup: () => void
+}
+
+export function useDualAudio(): {
+  startListening: () => Promise<void>
+  stopListening: () => Promise<void>
+  toggleListening: () => Promise<void>
+} {
+  const settings = useAppStore((s) => s.settings)
+  const isListening = useAppStore((s) => s.isListening)
+  const channelsRef = useRef<ChannelPipeline[]>([])
+  const speechRecRef = useRef<SpeechRecognitionInstance | null>(null)
+  const isListeningRef = useRef(false)
+  const isStartingRef = useRef(false)
+  const lastLiveKeyRef = useRef('')
+
+  const stopListening = useCallback(async () => {
+    isListeningRef.current = false
+    useAppStore.getState().setListening(false)
+    useAppStore.getState().setInterim('interviewer', '')
+    useAppStore.getState().setInterim('user', '')
+    useAppStore.getState().setAudioLevels({
+      interviewerDb: -60,
+      userDb: -60,
+      interviewerSpeaking: false,
+      userSpeaking: false
+    })
+
+    for (const ch of channelsRef.current) {
+      try {
+        ch.cleanup()
+        ch.stream.getTracks().forEach((t) => t.stop())
+        await ch.ctx.close().catch(() => {})
+      } catch {
+        // ignore
+      }
+    }
+    channelsRef.current = []
+
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop()
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null
+    }
+
+    await window.copilotApi.stopLiveSttStream().catch(() => {})
+  }, [])
+
+  const handleUtteranceTranscript = useCallback(
+    async (
+      speaker: SpeakerRole,
+      rawText: string,
+      latencyMs: number,
+      providerTag?: string
+    ) => {
+      const cleaned = rawText.trim()
+      if (!cleaned) return
+      if (HALLUCINATION_SET.has(cleaned.toLowerCase())) return
+
+      const store = useAppStore.getState()
+      store.addTranscriptEntry({
+        id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        speaker,
+        text: cleaned,
+        timestamp: Date.now(),
+        isFinal: true,
+        sttLatencyMs: latencyMs,
+        provider: providerTag ?? (store.runtimeSttProvider || store.settings.stt.provider)
+      })
+
+      if (speaker === 'interviewer' && store.settings.audio.autoTriggerAnswer) {
+        const candidateQ = useAppStore.getState().pendingAutoQuestion || cleaned
+        const isQuestion = await window.copilotApi.checkIsQuestion(candidateQ)
+        if (isQuestion && !useAppStore.getState().isStreaming) {
+          void useAppStore.getState().triggerAnswer({
+            questionOverride: candidateQ
+          })
+        }
+      }
+    },
+    []
+  )
+
+  const attachAudioChannel = useCallback(
+    async (speaker: SpeakerRole, stream: MediaStream) => {
+      const ctx = new AudioContext()
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {})
+      }
+      const source = ctx.createMediaStreamSource(stream)
+      const sampleRate = ctx.sampleRate
+
+      // VAD & Live Hybrid-VAD state per channel
+      const preRoll: Float32Array[] = []
+      const MAX_PREROLL_FRAMES = 10 // ~420ms
+      let speechFrames: Float32Array[] = []
+      let isSpeaking = false
+      let speechStartAt = 0
+      let lastVoiceAt = 0
+      let liveAccum: Float32Array[] = []
+      let liveSamples = 0
+      let liveSpeaking = false
+      let liveLastVoiceAt = 0
+
+      const flushLiveChunks = (): void => {
+        if (liveSamples <= 0) return
+        const merged = mergeFloatChunks(liveAccum, liveSamples)
+        liveAccum = []
+        liveSamples = 0
+        const pcm16 = downsampleTo16kInt16(merged, sampleRate)
+        window.copilotApi.sendLiveSttPcm(speaker, pcm16.buffer as ArrayBuffer)
+      }
+
+      const flushVadSpeech = async (): Promise<void> => {
+        if (speechFrames.length === 0) return
+        const framesToSend = speechFrames
+        const durationMs = Math.max(180, Date.now() - speechStartAt)
+        speechFrames = []
+        isSpeaking = false
+
+        const st = useAppStore.getState()
+        const activeProvider: STTProviderId =
+          st.runtimeSttProvider ?? st.settings.stt.provider
+        if (
+          activeProvider === 'deepgram' ||
+          activeProvider === 'gemini-live-transcribe' ||
+          activeProvider === 'web-speech'
+        ) {
+          st.setInterim(speaker, '')
+          return
+        }
+        if (durationMs < 220) {
+          st.setInterim(speaker, '')
+          return
+        }
+
+        st.setInterim(speaker, 'Transcribing speech...')
+        try {
+          const wavBuffer = encodeWavFromFloatChunks(framesToSend, sampleRate)
+          const result = await window.copilotApi.transcribeAudioChunk({
+            audioBuffer: wavBuffer,
+            mimeType: 'audio/wav',
+            speaker,
+            durationMs,
+            providerOverride: st.runtimeSttProvider ?? undefined
+          })
+
+          if (result.fallbackNotice) {
+            useAppStore.getState().setStatusNotice({
+              type: 'info',
+              text: result.fallbackNotice
+            })
+          }
+
+          if (result.error) {
+            useAppStore.getState().setInterim(speaker, '')
+            useAppStore.getState().setStatusNotice({
+              type: 'error',
+              text: result.error
+            })
+            return
+          }
+
+          useAppStore.getState().setActiveSttTarget(result.provider, result.model ?? null)
+
+          if (result.text) {
+            const providerLabel = result.model
+              ? `${result.provider}/${result.model}`
+              : result.provider
+            await handleUtteranceTranscript(
+              speaker,
+              result.text,
+              result.latencyMs,
+              providerLabel
+            )
+          } else {
+            useAppStore.getState().setInterim(speaker, '')
+          }
+        } catch (err) {
+          useAppStore.getState().setInterim(speaker, '')
+          useAppStore.getState().setStatusNotice({
+            type: 'error',
+            text: `Transcription error: ${err instanceof Error ? err.message : String(err)}`
+          })
+        }
+      }
+
+      let lastMeterUpdateAt = 0
+      let lastMeterDb = -60
+      let lastMeterSpeaking = false
+
+      const processAudioFrame = (rmsDb: number, pcm: Float32Array): void => {
+        if (!isListeningRef.current) return
+
+        const st = useAppStore.getState()
+        const currentSettings = st.settings
+        const effectiveSttProvider = st.runtimeSttProvider ?? currentSettings.stt.provider
+        const threshold = currentSettings.audio.vadThresholdDb
+        const silenceLimit = currentSettings.audio.silenceDurationMs
+        const maxDuration = currentSettings.audio.maxChunkDurationMs
+        const now = Date.now()
+        const aboveThreshold = rmsDb >= threshold
+        const roundedDb = Math.max(-60, Math.min(0, Math.round(rmsDb)))
+
+        if (
+          now - lastMeterUpdateAt >= 100 &&
+          (Math.abs(roundedDb - lastMeterDb) >= 2 || aboveThreshold !== lastMeterSpeaking)
+        ) {
+          lastMeterUpdateAt = now
+          lastMeterDb = roundedDb
+          lastMeterSpeaking = aboveThreshold
+          useAppStore.getState().setAudioLevels(
+            speaker === 'interviewer'
+              ? {
+                  interviewerDb: roundedDb,
+                  interviewerSpeaking: aboveThreshold
+                }
+              : {
+                  userDb: roundedDb,
+                  userSpeaking: aboveThreshold
+                }
+          )
+        }
+
+        if (effectiveSttProvider === 'deepgram') {
+          liveAccum.push(pcm)
+          liveSamples += pcm.length
+          if (liveSamples >= sampleRate * 0.16) {
+            flushLiveChunks()
+          }
+          return
+        }
+
+        if (effectiveSttProvider === 'gemini-live-transcribe') {
+          // Hybrid VAD: stream pre-roll + active speech, then immediately send audioStreamEnd
+          // on silence pause so Gemini Live finalizes inputTranscription without stalling on noise.
+          if (aboveThreshold) {
+            liveLastVoiceAt = now
+            if (!liveSpeaking) {
+              liveSpeaking = true
+              const currentInterim =
+                speaker === 'interviewer' ? st.interviewerInterim : st.userInterim
+              if (!currentInterim) {
+                st.setInterim(speaker, 'Listening...')
+              }
+              for (const pre of preRoll) {
+                liveAccum.push(pre)
+                liveSamples += pre.length
+              }
+              preRoll.length = 0
+            }
+            liveAccum.push(pcm)
+            liveSamples += pcm.length
+            if (liveSamples >= sampleRate * 0.16) {
+              flushLiveChunks()
+            }
+          } else if (liveSpeaking) {
+            if (now - liveLastVoiceAt < silenceLimit) {
+              liveAccum.push(pcm)
+              liveSamples += pcm.length
+              if (liveSamples >= sampleRate * 0.16) {
+                flushLiveChunks()
+              }
+            } else {
+              flushLiveChunks()
+              window.copilotApi.endLiveSttTurn(speaker)
+              liveSpeaking = false
+              const cur = speaker === 'interviewer' ? st.interviewerInterim : st.userInterim
+              if (cur === 'Listening...') {
+                st.setInterim(speaker, '')
+              }
+            }
+          } else {
+            preRoll.push(pcm)
+            if (preRoll.length > MAX_PREROLL_FRAMES) {
+              preRoll.shift()
+            }
+          }
+          return
+        }
+
+        if (effectiveSttProvider === 'web-speech') {
+          return
+        }
+
+        if (aboveThreshold) {
+          lastVoiceAt = now
+          if (!isSpeaking) {
+            isSpeaking = true
+            speechStartAt = now
+            speechFrames = [...preRoll, pcm]
+            preRoll.length = 0
+            useAppStore.getState().setInterim(speaker, 'Capturing speech...')
+          } else {
+            speechFrames.push(pcm)
+            if (now - speechStartAt >= maxDuration) {
+              void flushVadSpeech()
+            }
+          }
+        } else if (isSpeaking) {
+          speechFrames.push(pcm)
+          if (now - lastVoiceAt >= silenceLimit) {
+            void flushVadSpeech()
+          }
+        } else {
+          preRoll.push(pcm)
+          if (preRoll.length > MAX_PREROLL_FRAMES) {
+            preRoll.shift()
+          }
+        }
+      }
+
+      let workletNode: AudioWorkletNode | null = null
+      let workletUrl: string | null = null
+      let scriptNode: ScriptProcessorNode | null = null
+      const silentGain = ctx.createGain()
+      silentGain.gain.value = 0
+
+      try {
+        const blob = new Blob([WORKLET_PROCESSOR_CODE], {
+          type: 'application/javascript'
+        })
+        workletUrl = URL.createObjectURL(blob)
+        await ctx.audioWorklet.addModule(workletUrl)
+        workletNode = new AudioWorkletNode(ctx, 'vad-pcm-processor')
+        workletNode.port.onmessage = (ev) => {
+          const { rmsDb, pcm } = ev.data as { rmsDb: number; pcm: Float32Array }
+          processAudioFrame(rmsDb, pcm)
+        }
+        source.connect(workletNode)
+        workletNode.connect(silentGain)
+        silentGain.connect(ctx.destination)
+      } catch {
+        // Fallback ScriptProcessor if AudioWorklet unavailable
+        scriptNode = ctx.createScriptProcessor(2048, 2, 1)
+        scriptNode.onaudioprocess = (ev) => {
+          const chCount = ev.inputBuffer.numberOfChannels
+          const len = ev.inputBuffer.length
+          const copy = new Float32Array(len)
+          let sumSq = 0
+          for (let i = 0; i < len; i++) {
+            let s = 0
+            for (let c = 0; c < chCount; c++) {
+              s += ev.inputBuffer.getChannelData(c)[i] || 0
+            }
+            s /= Math.max(1, chCount)
+            copy[i] = s
+            sumSq += s * s
+          }
+          const rms = Math.sqrt(sumSq / Math.max(1, len))
+          const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5))
+          processAudioFrame(rmsDb, copy)
+        }
+        source.connect(scriptNode)
+        scriptNode.connect(silentGain)
+        silentGain.connect(ctx.destination)
+      }
+
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          if (isListeningRef.current) {
+            useAppStore.getState().setStatusNotice({
+              type: 'error',
+              text: `${speaker === 'interviewer' ? 'System audio' : 'Microphone'} stream ended unexpectedly.`
+            })
+          }
+        }
+      })
+
+      channelsRef.current.push({
+        speaker,
+        stream,
+        ctx,
+        cleanup: () => {
+          if (liveSpeaking) {
+            flushLiveChunks()
+            window.copilotApi.endLiveSttTurn(speaker)
+            liveSpeaking = false
+          }
+          if (isSpeaking && speechFrames.length > 0) {
+            void flushVadSpeech()
+          }
+          workletNode?.disconnect()
+          scriptNode?.disconnect()
+          source.disconnect()
+          silentGain.disconnect()
+          if (workletUrl) URL.revokeObjectURL(workletUrl)
+        }
+      })
+
+      // Connect Live STT after audio nodes attach so dB meters and pre-roll buffer capture immediately
+      const currentState = useAppStore.getState()
+      const activeStt = currentState.runtimeSttProvider ?? currentState.settings.stt.provider
+      if (activeStt === 'deepgram' || activeStt === 'gemini-live-transcribe') {
+        void window.copilotApi.startLiveSttStream(speaker)
+      }
+    },
+    [handleUtteranceTranscript]
+  )
+
+  const startListening = useCallback(async () => {
+    if (isListeningRef.current || isStartingRef.current) return
+    isStartingRef.current = true
+    const state = useAppStore.getState()
+    const { audio, stt, overlay } = state.settings
+
+    if (!audio.captureSystemAudio && !audio.captureMicrophone && stt.provider !== 'web-speech') {
+      isStartingRef.current = false
+      state.setStatusNotice({
+        type: 'error',
+        text: 'Both System Audio and Microphone are disabled in Settings. Enable at least one input channel.'
+      })
+      return
+    }
+
+    isListeningRef.current = true
+    state.setListening(true)
+    state.setStatusNotice(null)
+
+    if (overlay.autoPassiveOnListen) {
+      void window.copilotApi.setInteractionMode('passive')
+    }
+
+    const errors: string[] = []
+
+    try {
+      // Channel A: System Audio Loopback (Interviewer)
+      if (audio.captureSystemAudio) {
+        try {
+          const sysStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true
+          })
+          sysStream.getVideoTracks().forEach((t) => t.stop())
+          const audioTracks = sysStream.getAudioTracks()
+          if (audioTracks.length > 0) {
+            await attachAudioChannel('interviewer', new MediaStream(audioTracks))
+          } else {
+            errors.push('System audio loopback returned no audio tracks.')
+          }
+        } catch (err) {
+          errors.push(`System audio capture failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+
+      // Channel B: Microphone (User)
+      if (audio.captureMicrophone) {
+        try {
+          let micStream: MediaStream
+          try {
+            micStream = await navigator.mediaDevices.getUserMedia({
+              audio:
+                audio.micDeviceId && audio.micDeviceId !== 'default'
+                  ? {
+                      deviceId: { exact: audio.micDeviceId },
+                      echoCancellation: true,
+                      noiseSuppression: true
+                    }
+                  : {
+                      echoCancellation: true,
+                      noiseSuppression: true
+                    }
+            })
+          } catch (exactErr) {
+            if (audio.micDeviceId && audio.micDeviceId !== 'default') {
+              micStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  echoCancellation: true,
+                  noiseSuppression: true
+                }
+              })
+            } else {
+              throw exactErr
+            }
+          }
+          await attachAudioChannel('user', micStream)
+        } catch (err) {
+          errors.push(`Microphone capture failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+
+      // Zero-key Browser Web Speech fallback for mic testing
+      if (stt.provider === 'web-speech') {
+        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+        if (SpeechRec) {
+          const rec = new SpeechRec()
+          rec.continuous = true
+          rec.interimResults = true
+          rec.lang = stt.language || 'en-US'
+          rec.onresult = (event) => {
+            let interim = ''
+            for (let i = event.resultIndex; i < event.results.length; i++) {
+              const res = event.results[i]
+              const text = res[0]?.transcript ?? ''
+              if (res.isFinal) {
+                void handleUtteranceTranscript('user', text, 0)
+              } else {
+                interim += text
+              }
+            }
+            useAppStore.getState().setInterim('user', interim)
+          }
+          rec.onerror = (ev) => {
+            if (ev.error !== 'no-speech') {
+              useAppStore.getState().setStatusNotice({
+                type: 'error',
+                text: `Web Speech error: ${ev.error}`
+              })
+            }
+          }
+          rec.onend = () => {
+            if (isListeningRef.current && useAppStore.getState().settings.stt.provider === 'web-speech') {
+              try {
+                rec.start()
+              } catch {
+                // ignore
+              }
+            }
+          }
+          rec.start()
+          speechRecRef.current = rec
+        } else {
+          errors.push(
+            'Web Speech API is unavailable in this Electron build. Choose Groq, Gemini, OpenAI, Deepgram, or Local Whisper.'
+          )
+        }
+      }
+
+      if (channelsRef.current.length === 0 && !speechRecRef.current) {
+        await stopListening()
+        useAppStore.getState().setStatusNotice({
+          type: 'error',
+          text: errors.join(' | ') || 'Could not start any audio input channel.'
+        })
+      } else if (errors.length > 0) {
+        useAppStore.getState().setStatusNotice({
+          type: 'error',
+          text: errors.join(' | ')
+        })
+      }
+    } catch (err) {
+      await stopListening()
+      useAppStore.getState().setStatusNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      isStartingRef.current = false
+    }
+  }, [attachAudioChannel, handleUtteranceTranscript, stopListening])
+
+  const toggleListening = useCallback(async () => {
+    if (isListeningRef.current) {
+      await stopListening()
+    } else {
+      await startListening()
+    }
+  }, [startListening, stopListening])
+
+  useEffect(() => {
+    const liveKey = `${settings.stt.provider}|${settings.stt.geminiLiveModel}|${settings.stt.deepgramModel}|${settings.stt.language}`
+    if (!isListening) {
+      lastLiveKeyRef.current = liveKey
+      return
+    }
+    if (lastLiveKeyRef.current === liveKey) return
+    lastLiveKeyRef.current = liveKey
+
+    const isLiveNow =
+      settings.stt.provider === 'deepgram' ||
+      settings.stt.provider === 'gemini-live-transcribe'
+
+    if (isLiveNow) {
+      for (const ch of channelsRef.current) {
+        void window.copilotApi.startLiveSttStream(ch.speaker)
+      }
+    } else {
+      void window.copilotApi.stopLiveSttStream().catch(() => {})
+    }
+  }, [
+    isListening,
+    settings.stt.provider,
+    settings.stt.geminiLiveModel,
+    settings.stt.deepgramModel,
+    settings.stt.language
+  ])
+
+  useEffect(() => {
+    return () => {
+      void stopListening()
+    }
+  }, [stopListening])
+
+  return { startListening, stopListening, toggleListening }
+}

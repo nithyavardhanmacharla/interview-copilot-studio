@@ -1,0 +1,96 @@
+import React from 'react'
+import {
+  BookOpen,
+  Code2,
+  Cpu,
+  History,
+  Layers,
+  MessageSquare,
+  Radio,
+  Settings,
+  Sparkles,
+  UserCheck
+} from 'lucide-react'
+import type { ActiveTab, InterviewMode } from '../../../shared/types'
+import { useAppStore } from '../store/useAppStore'
+
+const MODES: { id: InterviewMode; label: string; icon: React.ReactNode }[] = [
+  { id: 'behavioral', label: 'STAR', icon: <UserCheck className="h-3 w-3" /> },
+  { id: 'technical', label: 'Tech', icon: <Cpu className="h-3 w-3" /> },
+  { id: 'coding', label: 'Code', icon: <Code2 className="h-3 w-3" /> },
+  { id: 'system-design', label: 'Design', icon: <Layers className="h-3 w-3" /> },
+  { id: 'mock', label: 'Mock', icon: <Radio className="h-3 w-3" /> }
+]
+
+const TABS: { id: ActiveTab; label: string; icon: React.ReactNode }[] = [
+  { id: 'live', label: 'Live Answer', icon: <Sparkles className="h-3.5 w-3.5" /> },
+  { id: 'transcript', label: 'Transcript', icon: <MessageSquare className="h-3.5 w-3.5" /> },
+  { id: 'context', label: 'Context', icon: <BookOpen className="h-3.5 w-3.5" /> },
+  { id: 'mock', label: 'Mock', icon: <Radio className="h-3.5 w-3.5" /> },
+  { id: 'history', label: 'History', icon: <History className="h-3.5 w-3.5" /> },
+  { id: 'settings', label: 'Settings', icon: <Settings className="h-3.5 w-3.5" /> }
+]
+
+export const ModeSelector: React.FC = () => {
+  const mode = useAppStore((s) => s.mode)
+  const activeTab = useAppStore((s) => s.activeTab)
+  const setMode = useAppStore((s) => s.setMode)
+  const setActiveTab = useAppStore((s) => s.setActiveTab)
+
+  return (
+    <div className="flex flex-col gap-1.5 border-b border-white/10 bg-slate-950/60 px-3 py-1.5">
+      {/* Main Tabs */}
+      <div className="flex items-center gap-1 overflow-x-auto">
+        {TABS.map((t) => {
+          const active = activeTab === t.id
+          return (
+            <button
+              key={t.id}
+              onClick={() => {
+                setActiveTab(t.id)
+                if (t.id === 'mock') setMode('mock')
+              }}
+              className={`flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                active
+                  ? 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/35'
+                  : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+              }`}
+            >
+              {t.icon}
+              <span>{t.label}</span>
+            </button>
+          )
+        })}
+      </div>
+
+      {/* Mode Pills */}
+      {(activeTab === 'live' || activeTab === 'transcript') && (
+        <div className="flex items-center gap-1">
+          <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+            Mode
+          </span>
+          {MODES.map((m) => {
+            const active = mode === m.id
+            return (
+              <button
+                key={m.id}
+                onClick={() => {
+                  setMode(m.id)
+                  if (m.id === 'mock') setActiveTab('mock')
+                }}
+                className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition ${
+                  active
+                    ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
+                    : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
+                }`}
+              >
+                {m.icon}
+                <span>{m.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}

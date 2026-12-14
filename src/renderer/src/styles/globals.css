@@ -1,0 +1,107 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+/* Highlight.js & Markdown teleprompter typography */
+.teleprompter-markdown {
+  line-height: 1.55;
+  color: #e2e8f0;
+}
+
+.teleprompter-markdown h1,
+.teleprompter-markdown h2,
+.teleprompter-markdown h3 {
+  color: #93c5fd;
+  font-weight: 600;
+  margin-top: 0.75rem;
+  margin-bottom: 0.35rem;
+}
+
+.teleprompter-markdown p {
+  margin-bottom: 0.5rem;
+}
+
+.teleprompter-markdown ul,
+.teleprompter-markdown ol {
+  padding-left: 1.25rem;
+  margin-bottom: 0.55rem;
+}
+
+.teleprompter-markdown ul {
+  list-style-type: disc;
+}
+
+.teleprompter-markdown ol {
+  list-style-type: decimal;
+}
+
+.teleprompter-markdown li {
+  margin-bottom: 0.3rem;
+}
+
+.teleprompter-markdown strong {
+  color: #f8fafc;
+  font-weight: 650;
+}
+
+.teleprompter-markdown code:not(pre code) {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.3rem;
+  font-size: 0.88em;
+  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+}
+
+.teleprompter-markdown pre {
+  margin: 0.6rem 0;
+  border-radius: 0.65rem;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: #090c14;
+}
+
+.teleprompter-markdown blockquote {
+  border-left: 3px solid #38bdf8;
+  padding-left: 0.75rem;
+  color: #cbd5e1;
+  margin: 0.5rem 0;
+}

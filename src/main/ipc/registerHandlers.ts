@@ -1,0 +1,198 @@
+import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { writeFile } from 'fs/promises'
+import type {
+  AppSettings,
+  CompanionSnapshot,
+  HotkeyAction,
+  HotkeyStatus,
+  SelfCaptureProofResult,
+  StealthStatus
+} from '../../shared/types'
+import type { LanCompanionServer } from '../services/companion/lanServer'
+import type { GlobalShortcutManager } from '../shortcuts'
+import { captureActiveScreenDataUrl, registerAudioAndScreenHandlers } from './audioHandlers'
+import { registerLlmHandlers } from './llmHandlers'
+import { registerRagHandlers } from './ragHandlers'
+import { registerStorageHandlers, type LocalDataStore } from './storageHandlers'
+import { registerSttHandlers, type LiveSttController } from './sttHandlers'
+
+export interface MainAppController {
+  getMainWindow: () => BrowserWindow | null
+  openSnipper: () => Promise<void>
+  submitSnipCrop: (dataUrl: string) => void
+  cancelSnip: () => void
+  getStealthStatus: () => StealthStatus
+  setInteractionMode: (mode: 'passive' | 'interactive') => StealthStatus
+  setContentProtection: (enabled: boolean) => StealthStatus
+  setGhostMode: (enabled: boolean) => StealthStatus
+  setTrayHidden: (hidden: boolean) => StealthStatus
+  setHeadlessMode: (hidden: boolean) => StealthStatus
+  setCompactMode: (compact: boolean) => void
+  minimizeWindow: () => void
+  setOpacity: (opacity: number) => number
+  resetFocusCounter: () => StealthStatus
+  applyHotkeyBindings: (hotkeys: Record<HotkeyAction, string>) => Record<HotkeyAction, HotkeyStatus>
+  getHotkeyStatuses: () => Record<HotkeyAction, HotkeyStatus>
+  onSettingsUpdated: (settings: AppSettings) => void
+}
+
+export function registerAllHandlers(options: {
+  store: LocalDataStore
+  lanServer: LanCompanionServer
+  shortcutManager: GlobalShortcutManager
+  controller: MainAppController
+}): { liveStt: LiveSttController } {
+  const { store, lanServer, controller } = options
+
+  registerStorageHandlers(store, (nextSettings) => {
+    controller.onSettingsUpdated(nextSettings)
+  })
+
+  registerAudioAndScreenHandlers({
+    getMainWindow: controller.getMainWindow,
+    openSnipper: controller.openSnipper
+  })
+
+  const liveStt = registerSttHandlers(store, controller.getMainWindow)
+  registerRagHandlers(store, controller.getMainWindow)
+  registerLlmHandlers(store, controller.getMainWindow, lanServer)
+
+  // Snipper coordination
+  ipcMain.handle('snipper:submit-crop', (_ev, dataUrl: string) => {
+    controller.submitSnipCrop(dataUrl)
+    return true
+  })
+
+  ipcMain.handle('snipper:cancel', () => {
+    controller.cancelSnip()
+    return true
+  })
+
+  // Stealth & window controls
+  ipcMain.handle('stealth:get-status', () => controller.getStealthStatus())
+
+  ipcMain.handle('stealth:set-interaction-mode', (_ev, mode: 'passive' | 'interactive') => {
+    return controller.setInteractionMode(mode)
+  })
+
+  ipcMain.handle('stealth:set-content-protection', (_ev, enabled: boolean) => {
+    return controller.setContentProtection(enabled)
+  })
+
+  ipcMain.handle('stealth:set-ghost', (_ev, enabled: boolean) => {
+    return controller.setGhostMode(enabled)
+  })
+
+  ipcMain.handle('stealth:set-tray-hidden', (_ev, hidden: boolean) => {
+    return controller.setTrayHidden(hidden)
+  })
+
+  ipcMain.handle('stealth:set-headless', (_ev, hidden: boolean) => {
+    return controller.setHeadlessMode(hidden)
+  })
+
+  ipcMain.handle('stealth:reset-focus-counter', () => {
+    return controller.resetFocusCounter()
+  })
+
+  ipcMain.handle(
+    'stealth:run-capture-proof',
+    async (): Promise<SelfCaptureProofResult> => {
+      const win = controller.getMainWindow()
+      const stealthBefore = controller.getStealthStatus()
+      const capture = await captureActiveScreenDataUrl(win, {
+        maxWidth: 1280,
+        format: 'png'
+      })
+      const stealthAfter = controller.getStealthStatus()
+      return {
+        thumbnailDataUrl: capture.dataUrl,
+        displayCount: 1,
+        capturedAt: Date.now(),
+        stealthBefore,
+        stealthAfter
+      }
+    }
+  )
+
+  ipcMain.handle('window:set-opacity', (_ev, opacity: number) => {
+    return controller.setOpacity(opacity)
+  })
+
+  ipcMain.handle('window:set-compact', (_ev, compact: boolean) => {
+    controller.setCompactMode(compact)
+    return true
+  })
+
+  ipcMain.handle('window:hide', () => {
+    const win = controller.getMainWindow()
+    if (win && !win.isDestroyed()) {
+      win.hide()
+    }
+    return true
+  })
+
+  ipcMain.handle('window:minimize', () => {
+    controller.minimizeWindow()
+    return true
+  })
+
+  ipcMain.handle('window:minimize-to-pill', () => {
+    controller.setCompactMode(true)
+    return true
+  })
+
+  // Hotkeys
+  ipcMain.handle('hotkeys:get-statuses', () => controller.getHotkeyStatuses())
+  ipcMain.handle(
+    'hotkeys:update',
+    (_ev, hotkeys: Record<HotkeyAction, string>) => {
+      const current = store.getSettings()
+      store.updateSettings({ ...current, hotkeys })
+      return controller.applyHotkeyBindings(hotkeys)
+    }
+  )
+
+  // Headless LAN Companion Server
+  ipcMain.handle('companion:start', async (_ev, port?: number) => {
+    const settings = store.getSettings()
+    return lanServer.start(port ?? settings.overlay.companionPort)
+  })
+
+  ipcMain.handle('companion:stop', async () => {
+    return lanServer.stop()
+  })
+
+  ipcMain.handle('companion:status', async () => {
+    return lanServer.getStatus()
+  })
+
+  ipcMain.handle('companion:rotate-pin', async () => {
+    lanServer.regeneratePin()
+    return lanServer.getStatus()
+  })
+
+  ipcMain.on('companion:broadcast-snapshot', (_ev, snapshot: CompanionSnapshot) => {
+    lanServer.broadcastSnapshot(snapshot)
+  })
+
+  // Export Session Markdown
+  ipcMain.handle(
+    'session:export-markdown',
+    async (_ev, payload: { defaultFilename: string; content: string }) => {
+      const win = controller.getMainWindow()
+      const res = await dialog.showSaveDialog(win ?? undefined!, {
+        title: 'Export Interview Session as Markdown',
+        defaultPath: payload.defaultFilename || 'interview-session.md',
+        filters: [{ name: 'Markdown', extensions: ['md'] }]
+      })
+      if (res.canceled || !res.filePath) {
+        return { saved: false }
+      }
+      await writeFile(res.filePath, payload.content, 'utf8')
+      return { saved: true, filePath: res.filePath }
+    }
+  )
+
+  return { liveStt }
+}
