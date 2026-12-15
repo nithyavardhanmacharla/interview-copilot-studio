@@ -8,6 +8,7 @@ import type {
   AudioCaptureMode,
   CompanionStatus,
   ContextDocument,
+  CustomApiKeyStatus,
   HotkeyAction,
   HotkeyStatus,
   InterviewMode,
@@ -45,12 +46,14 @@ interface AppState {
   initialized: boolean
   settings: AppSettings
   keyStatuses: ApiKeyStatus[]
+  customKeyStatuses: CustomApiKeyStatus[]
   hotkeyStatuses: Record<HotkeyAction, HotkeyStatus>
   stealthStatus: StealthStatus | null
   companionStatus: CompanionStatus | null
 
   activeTab: ActiveTab
   mode: InterviewMode
+  focusMode: boolean
   isListening: boolean
   audioLevels: AudioLevelsState
 
@@ -78,6 +81,8 @@ interface AppState {
   initApp: () => Promise<void>
   setActiveTab: (tab: ActiveTab) => void
   setMode: (mode: InterviewMode) => void
+  setFocusMode: (enabled: boolean) => void
+  toggleFocusMode: () => void
   setListening: (listening: boolean) => void
   setAudioLevels: (levels: Partial<AudioLevelsState>) => void
   setInterim: (speaker: SpeakerRole, text: string) => void
@@ -92,6 +97,11 @@ interface AppState {
   saveSettings: (next: AppSettings) => Promise<void>
   setAudioCaptureMode: (mode: AudioCaptureMode) => Promise<void>
   saveApiKey: (provider: keyof ApiKeysPayload, value: string) => Promise<void>
+  addApiKey: (provider: keyof ApiKeysPayload, value: string) => Promise<void>
+  removeApiKey: (provider: keyof ApiKeysPayload, index: number) => Promise<void>
+  saveCustomApiKey: (id: string, value: string) => Promise<void>
+  addCustomApiKey: (id: string, value: string) => Promise<void>
+  removeCustomApiKey: (id: string, index: number) => Promise<void>
   refreshStealthStatus: () => Promise<void>
   setStealthStatus: (status: StealthStatus) => void
   setCompanionStatus: (status: CompanionStatus | null) => void
@@ -136,16 +146,34 @@ function createEmptySession(mode: InterviewMode): InterviewSession {
   }
 }
 
+function resetKeyTelemetryState(
+  state: AppState,
+  patch: Partial<Pick<AppState, 'keyStatuses' | 'customKeyStatuses' | 'runtimeSttProvider'>>,
+  includeStt: boolean
+): Partial<AppState> {
+  return {
+    ...patch,
+    telemetry: {
+      ...state.telemetry,
+      activeLlmProvider: null,
+      activeLlmModel: null,
+      ...(includeStt ? { activeSttProvider: null, activeSttModel: null } : {})
+    }
+  }
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   settings: DEFAULT_SETTINGS,
   keyStatuses: [],
+  customKeyStatuses: [],
   hotkeyStatuses: {} as Record<HotkeyAction, HotkeyStatus>,
   stealthStatus: null,
   companionStatus: null,
 
   activeTab: 'live',
   mode: 'technical',
+  focusMode: false,
   isListening: false,
   audioLevels: {
     interviewerDb: -60,
@@ -185,22 +213,32 @@ export const useAppStore = create<AppState>((set, get) => ({
   runtimeSttProvider: null,
 
   initApp: async () => {
-    const [settings, keyStatuses, docs, sessions, stealthStatus, hotkeyStatuses, companionStatus] =
-      await Promise.all([
-        window.copilotApi.getSettings(),
-        window.copilotApi.getKeyStatuses(),
-        window.copilotApi.listDocs(),
-        window.copilotApi.getSessions(),
-        window.copilotApi.getStealthStatus(),
-        window.copilotApi.getHotkeyStatuses(),
-        window.copilotApi.getCompanionStatus()
-      ])
+    const [
+      settings,
+      keyStatuses,
+      customKeyStatuses,
+      docs,
+      sessions,
+      stealthStatus,
+      hotkeyStatuses,
+      companionStatus
+    ] = await Promise.all([
+      window.copilotApi.getSettings(),
+      window.copilotApi.getKeyStatuses(),
+      window.copilotApi.getCustomApiKeyStatuses(),
+      window.copilotApi.listDocs(),
+      window.copilotApi.getSessions(),
+      window.copilotApi.getStealthStatus(),
+      window.copilotApi.getHotkeyStatuses(),
+      window.copilotApi.getCompanionStatus()
+    ])
 
     const initialSession = createEmptySession('technical')
     set({
       initialized: true,
       settings,
       keyStatuses,
+      customKeyStatuses,
       documents: docs,
       sessions,
       currentSessionId: initialSession.id,
@@ -210,8 +248,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
-  setActiveTab: (tab) => set({ activeTab: tab }),
+  setActiveTab: (tab) =>
+    set((s) => ({
+      activeTab: tab,
+      focusMode: tab === 'live' ? s.focusMode : false
+    })),
   setMode: (mode) => set({ mode }),
+  setFocusMode: (focusMode) => set({ focusMode }),
+  toggleFocusMode: () => set((s) => ({ focusMode: !s.focusMode })),
   setListening: (isListening) =>
     set((s) => ({
       isListening,
@@ -326,16 +370,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
 
   saveSettings: async (next) => {
+    const prev = get().settings
+    const llmChanged = JSON.stringify(prev.llm) !== JSON.stringify(next.llm)
+    const sttChanged = JSON.stringify(prev.stt) !== JSON.stringify(next.stt)
     const saved = await window.copilotApi.saveSettings(next)
+    const customKeyStatuses = await window.copilotApi.getCustomApiKeyStatuses()
     set((state) => ({
       settings: saved,
-      runtimeSttProvider: null,
+      customKeyStatuses,
+      ...(sttChanged ? { runtimeSttProvider: null } : {}),
       telemetry: {
         ...state.telemetry,
-        activeLlmProvider: null,
-        activeLlmModel: null,
-        activeSttProvider: null,
-        activeSttModel: null
+        ...(llmChanged ? { activeLlmProvider: null, activeLlmModel: null } : {}),
+        ...(sttChanged ? { activeSttProvider: null, activeSttModel: null } : {})
       }
     }))
   },
@@ -353,17 +400,32 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   saveApiKey: async (provider, value) => {
     const keyStatuses = await window.copilotApi.setApiKey(provider, value)
-    set((state) => ({
-      keyStatuses,
-      runtimeSttProvider: null,
-      telemetry: {
-        ...state.telemetry,
-        activeLlmProvider: null,
-        activeLlmModel: null,
-        activeSttProvider: null,
-        activeSttModel: null
-      }
-    }))
+    set((state) => resetKeyTelemetryState(state, { keyStatuses, runtimeSttProvider: null }, true))
+  },
+
+  addApiKey: async (provider, value) => {
+    const keyStatuses = await window.copilotApi.addApiKey(provider, value)
+    set((state) => resetKeyTelemetryState(state, { keyStatuses, runtimeSttProvider: null }, true))
+  },
+
+  removeApiKey: async (provider, index) => {
+    const keyStatuses = await window.copilotApi.removeApiKey(provider, index)
+    set((state) => resetKeyTelemetryState(state, { keyStatuses, runtimeSttProvider: null }, true))
+  },
+
+  saveCustomApiKey: async (id, value) => {
+    const customKeyStatuses = await window.copilotApi.setCustomApiKey(id, value)
+    set((state) => resetKeyTelemetryState(state, { customKeyStatuses }, false))
+  },
+
+  addCustomApiKey: async (id, value) => {
+    const customKeyStatuses = await window.copilotApi.addCustomApiKey(id, value)
+    set((state) => resetKeyTelemetryState(state, { customKeyStatuses }, false))
+  },
+
+  removeCustomApiKey: async (id, index) => {
+    const customKeyStatuses = await window.copilotApi.removeCustomApiKey(id, index)
+    set((state) => resetKeyTelemetryState(state, { customKeyStatuses }, false))
   },
 
   refreshStealthStatus: async () => {
@@ -691,11 +753,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   wipeAllLocalData: async (includeKeys = false) => {
     const res = await window.copilotApi.wipeAllLocalData(includeKeys)
+    const customKeyStatuses = await window.copilotApi.getCustomApiKeyStatuses()
     const fresh = createEmptySession(get().mode)
     set({
       documents: res.docs,
       sessions: res.sessions,
       keyStatuses: res.keyStatuses,
+      customKeyStatuses,
       currentSessionId: fresh.id,
       transcript: [],
       currentQuestion: '',

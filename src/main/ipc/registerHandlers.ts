@@ -34,6 +34,8 @@ export interface MainAppController {
   setTrayHidden: (hidden: boolean) => StealthStatus
   setHeadlessMode: (hidden: boolean) => StealthStatus
   setCompactMode: (compact: boolean) => void
+  getWindowBounds: () => { x: number; y: number; width: number; height: number } | null
+  setWindowSize: (width: number, height: number) => { width: number; height: number } | null
   minimizeWindow: () => void
   setOpacity: (opacity: number) => number
   resetFocusCounter: () => StealthStatus
@@ -132,6 +134,17 @@ export function registerAllHandlers(options: {
     controller.setCompactMode(compact)
     return true
   })
+
+  ipcMain.handle('window:get-bounds', () => {
+    return controller.getWindowBounds()
+  })
+
+  ipcMain.handle(
+    'window:set-size',
+    (_ev, payload: { width: number; height: number }) => {
+      return controller.setWindowSize(payload.width, payload.height)
+    }
+  )
 
   ipcMain.handle('window:hide', () => {
     const win = controller.getMainWindow()

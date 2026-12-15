@@ -587,6 +587,46 @@ const controller: MainAppController = {
     invalidateRendererPaint(mainWindow)
   },
 
+  getWindowBounds: () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null
+    const b = mainWindow.getBounds()
+    return { x: b.x, y: b.y, width: b.width, height: b.height }
+  },
+
+  setWindowSize: (width: number, height: number) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore()
+    }
+    if (isCompactMode) {
+      isCompactMode = false
+      mainWindow.setResizable(true)
+      mainWindow.setMaximumSize(4000, 4000)
+      mainWindow.setMinimumSize(360, 240)
+      const currentSettings = store.getSettings()
+      if (currentSettings.overlay.compactMode) {
+        store.updateSettings({
+          ...currentSettings,
+          overlay: { ...currentSettings.overlay, compactMode: false }
+        })
+      }
+    }
+
+    const current = mainWindow.getBounds()
+    const display = screen.getDisplayNearestPoint({ x: current.x, y: current.y }).workArea
+    const nextW = Math.max(360, Math.min(Math.round(width), display.width))
+    const nextH = Math.max(240, Math.min(Math.round(height), display.height))
+    const nextX = Math.max(display.x, Math.min(current.x, display.x + display.width - nextW))
+    const nextY = Math.max(display.y, Math.min(current.y, display.y + display.height - nextH))
+
+    mainWindow.setBounds({ x: nextX, y: nextY, width: nextW, height: nextH })
+    expandedHeight = nextH
+    store.setWindowBounds({ x: nextX, y: nextY, width: nextW, height: nextH })
+    scheduleReinforceStealth()
+    invalidateRendererPaint(mainWindow)
+    return { width: nextW, height: nextH }
+  },
+
   minimizeWindow: () => {
     if (!mainWindow || mainWindow.isDestroyed()) return
     const settings = store.getSettings()

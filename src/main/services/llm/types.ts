@@ -1,4 +1,4 @@
-import type { GeminiThinkingLevel } from '../../../shared/types'
+import type { CustomApiProfile, GeminiThinkingLevel } from '../../../shared/types'
 
 export interface ChatImageInput {
   mimeType: string
@@ -15,6 +15,7 @@ export interface LLMStreamParams {
   model: string
   apiKey?: string
   baseUrl?: string
+  customProfile?: CustomApiProfile
   systemPrompt: string
   messages: ChatTurn[]
   temperature: number

@@ -8,6 +8,8 @@ import type {
   ApiKeyStatus,
   AppSettings,
   ContextDocument,
+  CustomApiKeyStatus,
+  CustomApiProfile,
   InterviewSession
 } from '../../shared/types'
 import { clearAllFailoverCooldowns } from '../services/failoverCache'
@@ -36,11 +38,24 @@ interface PersistedDatabase {
   settings: AppSettings
   windowBounds: WindowBounds
   encryptedKeys: Record<string, string>
+  encryptedKeyPools?: Record<string, string[]>
   sealedVaultKey?: string
   encryptedVault?: EncryptedVaultBlob
   documents: ContextDocument[]
   ragChunks: StoredChunk[]
   sessions: InterviewSession[]
+}
+
+function parseKeyEntries(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[\r\n,;]+/)) {
+    const trimmed = part.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
 }
 
 const KEY_PROVIDERS: (keyof ApiKeysPayload)[] = [
@@ -49,22 +64,108 @@ const KEY_PROVIDERS: (keyof ApiKeysPayload)[] = [
   'openai',
   'anthropic',
   'openrouter',
-  'deepgram'
+  'deepgram',
+  'customStt'
 ]
 
+const LEGACY_SPOKEN_TONE =
+  'Concise, natural, first-person spoken cadence. Avoid robotic corporate buzzwords.'
+
+const DEPRECATED_OPENAI_HEAVY_MODELS = new Set([
+  'gpt-4o',
+  'gpt-4.1',
+  'o3',
+  'o3-pro',
+  'o1',
+  'gpt-5',
+  'gpt-5-pro',
+  'gpt-5.2-chat-latest'
+])
+
+const DEPRECATED_OPENAI_LIGHT_MODELS = new Set([
+  'gpt-4o-mini',
+  'gpt-4.1-mini',
+  'o3-mini',
+  'o1-mini',
+  'gpt-5-mini',
+  'gpt-5-nano',
+  'gpt-5.4-nano'
+])
+
+const DEPRECATED_OPENAI_STT_MODELS = new Set([
+  'whisper-1',
+  'gpt-4o-transcribe',
+  'gpt-4o-mini-transcribe',
+  'gpt-4o-transcribe-diarize'
+])
+
+function migrateOpenAiLlmModel(model?: string): string | undefined {
+  if (!model) return model
+  const normalized = model.trim()
+  if (DEPRECATED_OPENAI_HEAVY_MODELS.has(normalized)) return 'gpt-6.2-sol'
+  if (DEPRECATED_OPENAI_LIGHT_MODELS.has(normalized)) return 'gpt-6-luna'
+  return model
+}
+
 function mergeSettings(partial?: Partial<AppSettings>): AppSettings {
+  const personaInput = { ...(partial?.persona ?? {}) }
+  if (personaInput.toneInstructions === LEGACY_SPOKEN_TONE) {
+    personaInput.toneInstructions = DEFAULT_SETTINGS.persona.toneInstructions
+  }
+  const llmInput = { ...(partial?.llm ?? {}) }
+  if (llmInput.maxTokens === 1100) {
+    llmInput.maxTokens = DEFAULT_SETTINGS.llm.maxTokens
+  }
+  if (llmInput.openrouterCustomModel === 'openai/gpt-4o-mini') {
+    llmInput.openrouterCustomModel = 'openai/gpt-6-luna'
+  }
+  const mergedModels = {
+    ...DEFAULT_SETTINGS.llm.models,
+    ...(partial?.llm?.models ?? {})
+  }
+  mergedModels.openai = migrateOpenAiLlmModel(mergedModels.openai) || DEFAULT_SETTINGS.llm.models.openai
+
+  const sttInput = { ...(partial?.stt ?? {}) }
+  if (sttInput.openaiModel && DEPRECATED_OPENAI_STT_MODELS.has(sttInput.openaiModel.trim())) {
+    sttInput.openaiModel = DEFAULT_SETTINGS.stt.openaiModel
+  }
+
+  const rawCustomApis = Array.isArray(partial?.llm?.customApis) ? partial.llm.customApis : []
+  const seenCustomIds = new Set<string>()
+  const sanitizedCustomApis: CustomApiProfile[] = []
+  for (const item of rawCustomApis) {
+    if (!item || typeof item !== 'object') continue
+    const id = String(item.id || '').trim()
+    if (!id || seenCustomIds.has(id)) continue
+    seenCustomIds.add(id)
+    sanitizedCustomApis.push({
+      id,
+      name: String(item.name || 'Custom API').trim() || 'Custom API',
+      protocol: item.protocol === 'anthropic-messages' ? 'anthropic-messages' : 'openai-chat',
+      baseUrl: String(item.baseUrl || '').trim(),
+      model: String(item.model || '').trim(),
+      supportsVision: Boolean(item.supportsVision),
+      needsKey: item.needsKey !== false,
+      headersJson: typeof item.headersJson === 'string' ? item.headersJson.trim() : ''
+    })
+  }
+
+  let activeCustomApiId = String(partial?.llm?.activeCustomApiId || '').trim()
+  if (!sanitizedCustomApis.some((a) => a.id === activeCustomApiId)) {
+    activeCustomApiId = sanitizedCustomApis[0]?.id ?? ''
+  }
+
   return {
     audio: { ...DEFAULT_SETTINGS.audio, ...(partial?.audio ?? {}) },
-    stt: { ...DEFAULT_SETTINGS.stt, ...(partial?.stt ?? {}) },
+    stt: { ...DEFAULT_SETTINGS.stt, ...sttInput },
     llm: {
       ...DEFAULT_SETTINGS.llm,
-      ...(partial?.llm ?? {}),
-      models: {
-        ...DEFAULT_SETTINGS.llm.models,
-        ...(partial?.llm?.models ?? {})
-      }
+      ...llmInput,
+      models: mergedModels,
+      customApis: sanitizedCustomApis,
+      activeCustomApiId
     },
-    persona: { ...DEFAULT_SETTINGS.persona, ...(partial?.persona ?? {}) },
+    persona: { ...DEFAULT_SETTINGS.persona, ...personaInput },
     overlay: { ...DEFAULT_SETTINGS.overlay, ...(partial?.overlay ?? {}) },
     hotkeys: { ...DEFAULT_SETTINGS.hotkeys, ...(partial?.hotkeys ?? {}) }
   }
@@ -74,7 +175,7 @@ export class LocalDataStore {
   private filePath: string
   private data: PersistedDatabase
   private vault: SensitiveVault
-  private keyCache = new Map<string, string>()
+  private poolCache = new Map<string, string[]>()
   private cachedVaultKey: Buffer | null = null
 
   constructor() {
@@ -162,6 +263,7 @@ export class LocalDataStore {
       settings: mergeSettings(),
       windowBounds: { width: 520, height: 680 },
       encryptedKeys: {},
+      encryptedKeyPools: {},
       documents: [],
       ragChunks: [],
       sessions: []
@@ -192,6 +294,7 @@ export class LocalDataStore {
         settings: mergeSettings(parsed.settings),
         windowBounds: parsed.windowBounds ?? fallbackDb.windowBounds,
         encryptedKeys: parsed.encryptedKeys ?? {},
+        encryptedKeyPools: parsed.encryptedKeyPools ?? {},
         sealedVaultKey: parsed.sealedVaultKey,
         encryptedVault: parsed.encryptedVault,
         documents: decryptedVault ? [] : plainDocuments,
@@ -253,6 +356,23 @@ export class LocalDataStore {
 
   updateSettings(next: AppSettings): AppSettings {
     this.data.settings = mergeSettings(next)
+    const validCustomSlots = new Set(
+      this.data.settings.llm.customApis.map((api) => `custom:${api.id}`)
+    )
+    for (const slot of Object.keys(this.data.encryptedKeys)) {
+      if (slot.startsWith('custom:') && !validCustomSlots.has(slot)) {
+        delete this.data.encryptedKeys[slot]
+        this.poolCache.delete(slot)
+      }
+    }
+    if (this.data.encryptedKeyPools) {
+      for (const slot of Object.keys(this.data.encryptedKeyPools)) {
+        if (slot.startsWith('custom:') && !validCustomSlots.has(slot)) {
+          delete this.data.encryptedKeyPools[slot]
+          this.poolCache.delete(slot)
+        }
+      }
+    }
     this.saveToDisk()
     return this.data.settings
   }
@@ -274,68 +394,178 @@ export class LocalDataStore {
     }
   }
 
-  setApiKey(provider: keyof ApiKeysPayload, rawValue: string): void {
-    const trimmed = rawValue.trim()
-    this.keyCache.delete(provider)
-    if (!trimmed) {
-      delete this.data.encryptedKeys[provider]
+  private encryptSecretValue(rawValue: string): string {
+    if (this.isEncryptionAvailable()) {
+      const encrypted = safeStorage.encryptString(rawValue)
+      return `safe:${encrypted.toString('base64')}`
+    }
+    const encoded = Buffer.from(rawValue, 'utf8').toString('base64')
+    return `plain:${encoded}`
+  }
+
+  private decryptSecretValue(stored: string, label: string): string {
+    try {
+      if (stored.startsWith('safe:')) {
+        if (!this.isEncryptionAvailable()) return ''
+        const buf = Buffer.from(stored.slice(5), 'base64')
+        return safeStorage.decryptString(buf)
+      }
+      if (stored.startsWith('plain:')) {
+        return Buffer.from(stored.slice(6), 'base64').toString('utf8')
+      }
+      return ''
+    } catch (err) {
+      console.error(`[LocalDataStore] Failed to decrypt ${label} key:`, err)
+      return ''
+    }
+  }
+
+  private setSecretPool(slot: string, keys: string[]): void {
+    const clean = parseKeyEntries(keys.join('\n'))
+    this.poolCache.delete(slot)
+    if (!this.data.encryptedKeyPools) {
+      this.data.encryptedKeyPools = {}
+    }
+
+    if (clean.length === 0) {
+      delete this.data.encryptedKeys[slot]
+      delete this.data.encryptedKeyPools[slot]
+      this.poolCache.set(slot, [])
       this.saveToDisk()
       return
     }
 
-    if (this.isEncryptionAvailable()) {
-      const encrypted = safeStorage.encryptString(trimmed)
-      this.data.encryptedKeys[provider] = `safe:${encrypted.toString('base64')}`
-    } else {
-      const encoded = Buffer.from(trimmed, 'utf8').toString('base64')
-      this.data.encryptedKeys[provider] = `plain:${encoded}`
-    }
-    this.keyCache.set(provider, trimmed)
+    const encryptedList = clean.map((k) => this.encryptSecretValue(k))
+    this.data.encryptedKeyPools[slot] = encryptedList
+    this.data.encryptedKeys[slot] = encryptedList[0]
+    this.poolCache.set(slot, clean)
     this.saveToDisk()
   }
 
-  getApiKey(provider: keyof ApiKeysPayload): string {
-    const cached = this.keyCache.get(provider)
+  private getSecretPool(slot: string): string[] {
+    const cached = this.poolCache.get(slot)
     if (cached !== undefined) return cached
 
-    const stored = this.data.encryptedKeys[provider]
-    if (!stored) {
-      this.keyCache.set(provider, '')
-      return ''
-    }
+    const poolEntries = this.data.encryptedKeyPools?.[slot]
+    const rawStoredList =
+      Array.isArray(poolEntries) && poolEntries.length > 0
+        ? poolEntries
+        : this.data.encryptedKeys[slot]
+          ? [this.data.encryptedKeys[slot]]
+          : []
 
-    try {
-      let decoded = ''
-      if (stored.startsWith('safe:')) {
-        if (!this.isEncryptionAvailable()) return ''
-        const buf = Buffer.from(stored.slice(5), 'base64')
-        decoded = safeStorage.decryptString(buf)
-      } else if (stored.startsWith('plain:')) {
-        decoded = Buffer.from(stored.slice(6), 'base64').toString('utf8')
-      }
-      this.keyCache.set(provider, decoded)
-      return decoded
-    } catch (err) {
-      console.error(`[LocalDataStore] Failed to decrypt ${provider} key:`, err)
-      return ''
-    }
+    const decodedList = parseKeyEntries(
+      rawStoredList
+        .map((s) => this.decryptSecretValue(s, slot))
+        .filter(Boolean)
+        .join('\n')
+    )
+    this.poolCache.set(slot, decodedList)
+    return decodedList
+  }
+
+  private addSecretPool(slot: string, rawInput: string): void {
+    const incoming = parseKeyEntries(rawInput)
+    if (incoming.length === 0) return
+    const existing = this.getSecretPool(slot)
+    this.setSecretPool(slot, [...existing, ...incoming])
+  }
+
+  private removeSecretPoolAt(slot: string, index: number): void {
+    const existing = this.getSecretPool(slot)
+    if (index < 0 || index >= existing.length) return
+    const next = existing.filter((_, idx) => idx !== index)
+    this.setSecretPool(slot, next)
+  }
+
+  private maskSecret(val: string): string {
+    if (val.length > 8) return `${val.slice(0, 4)}••••${val.slice(-4)}`
+    if (val.length > 0) return '••••••••'
+    return ''
+  }
+
+  setApiKey(provider: keyof ApiKeysPayload, rawValue: string): void {
+    this.setSecretPool(provider, parseKeyEntries(rawValue))
+  }
+
+  addApiKey(provider: keyof ApiKeysPayload, rawValue: string): void {
+    this.addSecretPool(provider, rawValue)
+  }
+
+  removeApiKey(provider: keyof ApiKeysPayload, index: number): void {
+    this.removeSecretPoolAt(provider, index)
+  }
+
+  getApiKeys(provider: keyof ApiKeysPayload): string[] {
+    return this.getSecretPool(provider)
+  }
+
+  getApiKey(provider: keyof ApiKeysPayload): string {
+    return this.getApiKeys(provider)[0] ?? ''
+  }
+
+  setCustomApiKey(profileId: string, rawValue: string): void {
+    const id = profileId.trim()
+    if (!id) return
+    this.setSecretPool(`custom:${id}`, parseKeyEntries(rawValue))
+  }
+
+  addCustomApiKey(profileId: string, rawValue: string): void {
+    const id = profileId.trim()
+    if (!id) return
+    this.addSecretPool(`custom:${id}`, rawValue)
+  }
+
+  removeCustomApiKey(profileId: string, index: number): void {
+    const id = profileId.trim()
+    if (!id) return
+    this.removeSecretPoolAt(`custom:${id}`, index)
+  }
+
+  getCustomApiKeys(profileId: string): string[] {
+    const id = profileId.trim()
+    if (!id) return []
+    return this.getSecretPool(`custom:${id}`)
+  }
+
+  getCustomApiKey(profileId: string): string {
+    return this.getCustomApiKeys(profileId)[0] ?? ''
   }
 
   getApiKeyStatuses(): ApiKeyStatus[] {
     const encryptionAvailable = this.isEncryptionAvailable()
     return KEY_PROVIDERS.map((provider) => {
-      const val = this.getApiKey(provider)
-      const maskedPreview =
-        val.length > 8
-          ? `${val.slice(0, 4)}••••${val.slice(-4)}`
-          : val.length > 0
-            ? '••••••••'
-            : ''
+      const vals = this.getApiKeys(provider)
+      const previews = vals.map((val, index) => ({
+        index,
+        maskedPreview: this.maskSecret(val)
+      }))
       return {
         provider,
-        configured: val.length > 0,
-        maskedPreview,
-        encryptionAvailable
+        configured: vals.length > 0,
+        maskedPreview: previews[0]?.maskedPreview ?? '',
+        encryptionAvailable,
+        keyCount: vals.length,
+        keys: previews
+      }
+    })
+  }
+
+  getCustomApiKeyStatuses(): CustomApiKeyStatus[] {
+    const encryptionAvailable = this.isEncryptionAvailable()
+    return this.data.settings.llm.customApis.map((api) => {
+      const vals = this.getCustomApiKeys(api.id)
+      const previews = vals.map((val, index) => ({
+        index,
+        maskedPreview: this.maskSecret(val)
+      }))
+      return {
+        id: api.id,
+        configured: vals.length > 0,
+        maskedPreview: previews[0]?.maskedPreview ?? '',
+        encryptionAvailable,
+        keyCount: vals.length,
+        keys: previews
       }
     })
   }
@@ -387,7 +617,8 @@ export class LocalDataStore {
     this.vault = { documents: [], ragChunks: [], sessions: [] }
     if (includeKeys) {
       this.data.encryptedKeys = {}
-      this.keyCache.clear()
+      this.data.encryptedKeyPools = {}
+      this.poolCache.clear()
       delete this.data.sealedVaultKey
       this.cachedVaultKey = null
     }
@@ -421,6 +652,53 @@ export function registerStorageHandlers(
       store.setApiKey(payload.provider, payload.value)
       clearAllFailoverCooldowns()
       return store.getApiKeyStatuses()
+    }
+  )
+
+  ipcMain.handle(
+    'storage:add-api-key',
+    (_ev, payload: { provider: keyof ApiKeysPayload; value: string }) => {
+      store.addApiKey(payload.provider, payload.value)
+      clearAllFailoverCooldowns()
+      return store.getApiKeyStatuses()
+    }
+  )
+
+  ipcMain.handle(
+    'storage:remove-api-key',
+    (_ev, payload: { provider: keyof ApiKeysPayload; index: number }) => {
+      store.removeApiKey(payload.provider, payload.index)
+      clearAllFailoverCooldowns()
+      return store.getApiKeyStatuses()
+    }
+  )
+
+  ipcMain.handle('storage:get-custom-key-statuses', () => store.getCustomApiKeyStatuses())
+
+  ipcMain.handle(
+    'storage:set-custom-key',
+    (_ev, payload: { id: string; value: string }) => {
+      store.setCustomApiKey(payload.id, payload.value)
+      clearAllFailoverCooldowns()
+      return store.getCustomApiKeyStatuses()
+    }
+  )
+
+  ipcMain.handle(
+    'storage:add-custom-key',
+    (_ev, payload: { id: string; value: string }) => {
+      store.addCustomApiKey(payload.id, payload.value)
+      clearAllFailoverCooldowns()
+      return store.getCustomApiKeyStatuses()
+    }
+  )
+
+  ipcMain.handle(
+    'storage:remove-custom-key',
+    (_ev, payload: { id: string; index: number }) => {
+      store.removeCustomApiKey(payload.id, payload.index)
+      clearAllFailoverCooldowns()
+      return store.getCustomApiKeyStatuses()
     }
   )
 

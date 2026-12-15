@@ -21,6 +21,15 @@ body,
   -webkit-app-region: no-drag;
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Custom sleek dark scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
@@ -42,7 +51,7 @@ body,
 
 /* Highlight.js & Markdown teleprompter typography */
 .teleprompter-markdown {
-  line-height: 1.55;
+  line-height: 1.48;
   color: #e2e8f0;
 }
 
@@ -51,18 +60,18 @@ body,
 .teleprompter-markdown h3 {
   color: #93c5fd;
   font-weight: 600;
-  margin-top: 0.75rem;
-  margin-bottom: 0.35rem;
+  margin-top: 0.5rem;
+  margin-bottom: 0.25rem;
 }
 
 .teleprompter-markdown p {
-  margin-bottom: 0.5rem;
+  margin-bottom: 0.35rem;
 }
 
 .teleprompter-markdown ul,
 .teleprompter-markdown ol {
-  padding-left: 1.25rem;
-  margin-bottom: 0.55rem;
+  padding-left: 1.2rem;
+  margin-bottom: 0.4rem;
 }
 
 .teleprompter-markdown ul {
@@ -79,7 +88,11 @@ body,
 
 .teleprompter-markdown strong {
   color: #f8fafc;
-  font-weight: 650;
+  font-weight: 700;
+}
+
+.teleprompter-markdown li > strong:first-child {
+  color: #7dd3fc;
 }
 
 .teleprompter-markdown code:not(pre code) {

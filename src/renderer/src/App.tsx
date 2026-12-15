@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useRef } from 'react'
 import { useDualAudio } from './hooks/useDualAudio'
 import { useIpcEvents } from './hooks/useIpcEvents'
 import { useAppStore } from './store/useAppStore'
@@ -21,16 +21,64 @@ export const App: React.FC = () => {
   const { toggleListening } = useDualAudio()
   useIpcEvents(toggleListening)
 
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+
   useEffect(() => {
     void initApp()
+    return () => {
+      resizeCleanupRef.current?.()
+    }
   }, [initApp])
 
   const isCompact = settings.overlay.compactMode
   const isInteractive = stealthStatus?.interactionMode !== 'passive'
 
+  const startCornerResize = (e: React.MouseEvent<HTMLDivElement>): void => {
+    if (isCompact) return
+    e.preventDefault()
+    e.stopPropagation()
+
+    const startX = e.screenX
+    const startY = e.screenY
+    const startW = window.outerWidth || window.innerWidth
+    const startH = window.outerHeight || window.innerHeight
+    let rafId: number | null = null
+    let pendingW = startW
+    let pendingH = startH
+
+    const flushResize = (): void => {
+      rafId = null
+      void window.copilotApi.setWindowSize(pendingW, pendingH)
+    }
+
+    const onMove = (moveEv: MouseEvent): void => {
+      pendingW = Math.max(360, startW + (moveEv.screenX - startX))
+      pendingH = Math.max(240, startH + (moveEv.screenY - startY))
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flushResize)
+      }
+    }
+
+    const stop = (): void => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      void window.copilotApi.setWindowSize(pendingW, pendingH)
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', stop)
+      resizeCleanupRef.current = null
+    }
+
+    resizeCleanupRef.current?.()
+    resizeCleanupRef.current = stop
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', stop)
+  }
+
   return (
     <div
-      className={`flex h-screen w-screen flex-col overflow-hidden rounded-2xl border transition-colors ${
+      className={`relative flex h-screen w-screen flex-col overflow-hidden rounded-2xl border transition-colors ${
         isCompact ? 'justify-center ' : ''
       }${
         isInteractive
@@ -64,6 +112,27 @@ export const App: React.FC = () => {
               </>
             )}
           </main>
+
+          {!stealthStatus?.clickThroughEnabled && (
+            <div
+              onMouseDown={startCornerResize}
+              onDoubleClick={() => void window.copilotApi.setWindowSize(640, 720)}
+              title="Drag to resize window · Double-click to expand (640×720)"
+              className="no-drag group absolute bottom-0 right-0 z-40 flex h-4 w-4 cursor-nwse-resize items-end justify-end p-0.5"
+            >
+              <svg
+                viewBox="0 0 12 12"
+                className="h-2.5 w-2.5 text-slate-500/70 transition group-hover:text-sky-300"
+              >
+                <path
+                  d="M11 4L4 11M11 8L8 11"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
+          )}
         </>
       )}
     </div>

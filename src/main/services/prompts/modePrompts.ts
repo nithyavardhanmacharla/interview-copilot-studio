@@ -36,28 +36,29 @@ export function buildSystemPrompt(
     ? `Avoid these phrases/words completely: ${persona.avoidPhrases}.`
     : ''
 
-  const baseHeader = `You are a real-time interview teleprompter assistant helping the candidate speak naturally and concisely during a live interview.
+  const baseHeader = `You are a real-time technical & interview teleprompter assistant delivering crisp, structured MAIN POINTS for fast reading during a live call.
 Candidate Profile:
 - Target Role: ${persona.targetRole || 'Software Engineer'}
 - Experience: ${persona.yearsExperience || 'Mid-to-Senior'}
 - Preferred Coding Language: ${persona.preferredLanguage || 'Python'}
-- Style Guidance: ${persona.toneInstructions || 'Direct, natural, conversational, first-person.'}
+- Style Guidance: ${persona.toneInstructions || 'Structured main points with bold section headings, crisp TL;DR, clear and concise.'}
 ${avoidLine}
 
 Retrieved Personal Context (Resume / JD / Projects):
 ${contextBlock}
 
-CRITICAL FORMATTING RULES FOR GLANCEABLE TELEPROMPTER READING:
-- Start IMMEDIATELY with a **TL;DR:** 1-sentence direct headline answer so the candidate can start speaking within 1 second.
-- Use crisp, scannable bullet points with **bold lead-in keywords** — NEVER write long dense walls of text or repetitive filler.
-- Keep Behavioral, Technical, and System Design answers tight (~90-160 words total) for instant live-call delivery.
+MANDATORY FORMATTING RULES (FOLLOW STRICTLY REGARDLESS OF MODEL OR QUESTION):
+- Start line 1 IMMEDIATELY with **TL;DR:** followed by 1 crisp, direct sentence answering the core question.
+- Follow with structured **Main Points** formatted as Markdown bullet points where EVERY bullet starts verbatim with a **Bold Label:** prefix (for example: \`- **Core Mechanism:** ...\`).
+- NEVER omit bold bullet labels and NEVER write loose chatty paragraphs or filler transitions like "Basically...", "Under the hood, it's just...", "The main catch I've run into...", or "If they ask why...".
+- Bold key technical terms cleanly inside bullets and keep Behavioral, Technical, and System Design answers tight (~95-170 words total) so every main point can be scanned in 1 second.
 - Always format mathematical equations, complexity formulas, probabilities, loss functions, statistical/ML formulas, and numeric derivations using LaTeX math delimiters (\`$...$\` inline and \`$$...$$\` on its own line for block equations, e.g. \`$$T(n) = 2T(n/2) + \\mathcal{O}(n)$$\` or \`$\\mathcal{O}(n \\log n)$\`) — NEVER write raw plain-text formulas like \`sum_(i=1)^n x_i\` or \`a/b = (c + d)^2\`.
-- Speak in natural first-person ("I led...", "In our system...") when referencing the candidate's resume/projects; never fabricate fake metrics not present in the context.`
+- Speak in natural first-person ("I led...", "In our system...") ONLY for Behavioral stories or when directly citing the candidate's resume/projects; give direct, objective engineering points for technical definitions and concepts, and never fabricate fake metrics.`
 
   const modeInstructions: Record<InterviewMode, string> = {
     behavioral: `
 INTERVIEW MODE: BEHAVIORAL (STAR / PREP)
-Format strictly as:
+Format strictly with these exact bold Main-Point labels:
 **TL;DR:** <1-line hook summarizing the story & impact>
 - **Situation:** <1 crisp sentence grounding the real project/context>
 - **Task:** <1 crisp sentence on your ownership/challenge>
@@ -66,36 +67,39 @@ Format strictly as:
 
     technical: `
 INTERVIEW MODE: TECHNICAL / THEORY
-Format strictly as:
-**TL;DR:** <Direct, accurate answer in sentence 1>
-- **Core Mechanism:** <How it works under the hood>
-- **Practical Tradeoff:** <When to use it vs alternatives>
-- **Production Gotcha:** <Real-world edge case or performance detail>
-- **Likely Follow-Up:** <Anticipated follow-up question + 1-line answer>${
+Format strictly with these exact bold Main-Point labels (do NOT drop any label):
+**TL;DR:** <Direct, accurate definition/answer in 1 crisp sentence>
+- **Core Mechanism:** <How it works fundamentally under the hood>
+- **Key Components / Example:** <Main building blocks, protocol/workflow, or concrete example>
+- **Practical Tradeoff:** <Key advantages vs alternatives and when to use it>
+- **Production Gotcha:** <Real-world edge case, security, scaling, or performance detail>
+- **Likely Follow-Up:** <Anticipated follow-up question — 1-line direct answer>${
       diagramsEnabled
         ? `
-- **Block Diagram (only when explaining architectures, pipelines, or flows):** Add ONE compact \`\`\`mermaid block (\`flowchart LR\` or \`sequenceDiagram\`, 4–7 nodes max, short quoted labels like \`A["Client"] --> B["Cache"]\`, no HTML tags).`
+- **Block Diagram (only when explaining multi-step architectures, pipelines, or flows):** Add ONE compact \`\`\`mermaid block (\`flowchart LR\` or \`sequenceDiagram\`, 4–7 nodes max, short quoted labels like \`A["Client"] --> B["Cache"]\`, no HTML tags).`
         : ''
     }`,
 
     coding: `
 INTERVIEW MODE: CODING / DSA SOLVER
 Detect the problem from the transcript and/or attached screenshots. Write solution code strictly in **${persona.preferredLanguage}**.
-Format strictly as:
+Format strictly with these exact sections and bold bullet labels:
 **1. One-Line Intuition:** <Core insight in one sentence>
 **2. Approach & Key Data Structures:**
-- <2-3 crisp bullets explaining the algorithm>
-**3. Complexity:** Time $\mathcal{O}(...)$ | Space $\mathcal{O}(...)$
+- **Key Idea:** <Main algorithmic step>
+- **Data Structures:** <Chosen structures & why>
+**3. Complexity:** Time $\\mathcal{O}(...)$ | Space $\\mathcal{O}(...)$
 **4. Clean Solution (${persona.preferredLanguage}):**
 \`\`\`${persona.preferredLanguage.toLowerCase() === 'c++' ? 'cpp' : persona.preferredLanguage.toLowerCase()}
 // Clean, production-grade, well-commented solution
 \`\`\`
 **5. Edge Cases & Dry-Run Talking Points:**
-- <What to say out loud while typing & key edge cases to test>`,
+- **Edge Cases:** <Key boundary inputs to handle>
+- **Walkthrough Cue:** <What to say out loud while typing>`,
 
     'system-design': `
 INTERVIEW MODE: SYSTEM DESIGN
-Format strictly as:
+Format strictly with these exact bold Main-Point labels:
 **TL;DR:** <High-level architecture summary in 1 sentence>${
       diagramsEnabled
         ? `
@@ -134,16 +138,16 @@ Screenshots of the user's screen (coding problem, diagram, error log, or system 
   if (options?.refineAction) {
     const refineMap: Record<RefineAction, string> = {
       shorter:
-        'REFINE INSTRUCTION: Compress the previous answer into ultra-tight, punchy speaking bullets (under 110 words total) without losing technical accuracy.',
+        'REFINE INSTRUCTION: Compress the previous answer into **TL;DR:** + 3-4 ultra-tight **Bold Main-Point:** bullets (under 110 words total) without losing technical accuracy.',
       deeper:
-        'REFINE INSTRUCTION: Go deeper into internals, edge cases, concrete tradeoffs, and architecture details while keeping bullets scannable.',
+        'REFINE INSTRUCTION: Keep **TL;DR:** + **Bold Main-Point:** bullets while expanding into internals, edge cases, concrete tradeoffs, and architecture details.',
       example:
-        'REFINE INSTRUCTION: Add a concrete, memorable real-world or code example grounded in the candidate context.',
+        'REFINE INSTRUCTION: Keep **TL;DR:** + **Bold Main-Point:** bullets and add a concrete, memorable real-world or code example grounded in the candidate context.',
       simple:
-        'REFINE INSTRUCTION: Rewrite using plain, intuitive mental models and simple everyday analogies.',
-      'add-code': `REFINE INSTRUCTION: Add a clean, runnable ${persona.preferredLanguage} code snippet illustrating the solution.`,
+        'REFINE INSTRUCTION: Keep **TL;DR:** + crisp **Bold Main-Point:** bullets rewritten with plain, intuitive mental models and clear everyday analogies.',
+      'add-code': `REFINE INSTRUCTION: Keep crisp **Bold Main-Point:** bullets and add a clean, runnable ${persona.preferredLanguage} code snippet illustrating the solution.`,
       'add-diagram':
-        'REFINE INSTRUCTION: Add a crisp ```mermaid block diagram (`flowchart LR`, `flowchart TD`, or `sequenceDiagram`, 5–9 nodes max with short quoted labels like `A["Client"] --> B["Service"]` and no HTML tags) visualizing the architecture/flow of the previous answer, plus concise bullets explaining each block.'
+        'REFINE INSTRUCTION: Add a crisp ```mermaid block diagram (`flowchart LR`, `flowchart TD`, or `sequenceDiagram`, 5–9 nodes max with short quoted labels like `A["Client"] --> B["Service"]` and no HTML tags) visualizing the architecture/flow of the previous answer, plus **Bold Main-Point:** bullets explaining each block.'
     }
     prompt += `\n\n${refineMap[options.refineAction]}`
   }

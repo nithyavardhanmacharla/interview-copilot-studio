@@ -2,6 +2,7 @@ import type {
   AppSettings,
   AudioCaptureMode,
   AudioSettings,
+  CustomApiProtocol,
   HotkeyAction,
   LLMProviderId,
   STTProviderId
@@ -143,7 +144,14 @@ export const LLM_PROVIDERS: {
   {
     id: 'openai',
     name: 'OpenAI',
-    models: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
+    models: [
+      'gpt-6-luna',
+      'gpt-6.1-terra',
+      'gpt-6.2-sol',
+      'gpt-6.3-astra',
+      'gpt-5.6-luna',
+      'gpt-5.6-sol'
+    ],
     supportsVision: true,
     needsKey: true
   },
@@ -160,7 +168,7 @@ export const LLM_PROVIDERS: {
     models: [
       'anthropic/claude-3.7-sonnet',
       'google/gemini-2.5-flash',
-      'openai/gpt-4o-mini',
+      'openai/gpt-6-luna',
       'deepseek/deepseek-chat'
     ],
     supportsVision: true,
@@ -172,6 +180,116 @@ export const LLM_PROVIDERS: {
     models: ['llama3.2', 'qwen2.5vl', 'llava', 'llama3.2-vision'],
     supportsVision: true,
     needsKey: false
+  },
+  {
+    id: 'custom',
+    name: 'Custom API (Add Any Endpoint)',
+    models: [],
+    supportsVision: true,
+    needsKey: false
+  }
+]
+
+export interface CustomApiPreset {
+  name: string
+  protocol: CustomApiProtocol
+  baseUrl: string
+  model: string
+  supportsVision: boolean
+  needsKey: boolean
+  note: string
+}
+
+export const CUSTOM_API_PRESETS: CustomApiPreset[] = [
+  {
+    name: 'DeepSeek',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    supportsVision: false,
+    needsKey: true,
+    note: 'DeepSeek V3 / Reasoner'
+  },
+  {
+    name: 'xAI Grok',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.x.ai/v1',
+    model: 'grok-3-mini',
+    supportsVision: true,
+    needsKey: true,
+    note: 'xAI API (OpenAI-compatible)'
+  },
+  {
+    name: 'Mistral AI',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.mistral.ai/v1',
+    model: 'mistral-small-latest',
+    supportsVision: true,
+    needsKey: true,
+    note: 'Mistral Cloud API'
+  },
+  {
+    name: 'Together AI',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.together.xyz/v1',
+    model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+    supportsVision: false,
+    needsKey: true,
+    note: 'Fast open-weights inference'
+  },
+  {
+    name: 'Fireworks AI',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.fireworks.ai/inference/v1',
+    model: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
+    supportsVision: false,
+    needsKey: true,
+    note: 'Sub-second open models'
+  },
+  {
+    name: 'Cerebras',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.cerebras.ai/v1',
+    model: 'llama-3.3-70b',
+    supportsVision: false,
+    needsKey: true,
+    note: 'Ultra-fast Cerebras Cloud'
+  },
+  {
+    name: 'Perplexity',
+    protocol: 'openai-chat',
+    baseUrl: 'https://api.perplexity.ai',
+    model: 'sonar',
+    supportsVision: false,
+    needsKey: true,
+    note: 'Live web-grounded answers'
+  },
+  {
+    name: 'LM Studio / vLLM',
+    protocol: 'openai-chat',
+    baseUrl: 'http://localhost:1234/v1',
+    model: 'local-model',
+    supportsVision: true,
+    needsKey: false,
+    note: 'Local OpenAI-compatible server'
+  },
+  {
+    name: 'Anthropic Proxy',
+    protocol: 'anthropic-messages',
+    baseUrl: 'https://api.anthropic.com/v1',
+    model: 'claude-3-7-sonnet-latest',
+    supportsVision: true,
+    needsKey: true,
+    note: 'Custom /v1/messages endpoint'
+  },
+  {
+    name: 'Blank Custom API',
+    protocol: 'openai-chat',
+    baseUrl: '',
+    model: '',
+    supportsVision: true,
+    needsKey: true,
+    note: 'Any OpenAI or Anthropic URL'
   }
 ]
 
@@ -180,12 +298,7 @@ export const STT_MODEL_OPTIONS: Record<
   string[]
 > = {
   'groq-whisper': ['whisper-large-v3-turbo', 'whisper-large-v3'],
-  'openai-whisper': [
-    'gpt-4o-mini-transcribe',
-    'gpt-4o-transcribe',
-    'gpt-4o-transcribe-diarize',
-    'whisper-1'
-  ],
+  'openai-whisper': ['gpt-transcribe'],
   deepgram: ['nova-3', 'nova-2', 'nova-2-meeting', 'nova-2-phonecall'],
   'gemini-transcribe': [
     'gemini-transcribe-1',
@@ -253,8 +366,8 @@ export const STT_PROVIDERS: {
   },
   {
     id: 'openai-whisper',
-    name: 'OpenAI Audio (gpt-4o-transcribe / whisper-1)',
-    description: 'OpenAI speech-to-text models including GPT-4o Transcribe & Whisper',
+    name: 'OpenAI Audio (gpt-transcribe)',
+    description: 'High-accuracy OpenAI speech-to-text transcription model',
     needsKey: true,
     keyHint: 'Uses OpenAI API Key'
   },
@@ -267,10 +380,10 @@ export const STT_PROVIDERS: {
   },
   {
     id: 'local-whisper',
-    name: 'Local Offline Whisper (faster-whisper / whisper.cpp)',
-    description: 'Local OpenAI-compatible HTTP endpoint (zero cloud calls)',
+    name: 'Custom / Local Whisper API (Any URL)',
+    description: 'Any local or cloud OpenAI-compatible /v1/audio/transcriptions endpoint',
     needsKey: false,
-    keyHint: '100% offline — no API key required'
+    keyHint: 'Works with faster-whisper, whisper.cpp, or any custom Whisper URL (+ optional API key)'
   },
   {
     id: 'web-speech',
@@ -297,7 +410,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     provider: 'groq-whisper',
     language: 'en',
     groqModel: 'whisper-large-v3-turbo',
-    openaiModel: 'whisper-1',
+    openaiModel: 'gpt-transcribe',
     deepgramModel: 'nova-3',
     geminiTranscribeModel: 'gemini-3.5-transcribe',
     geminiLiveModel: 'gemini-3.5-transcribe-live',
@@ -311,16 +424,19 @@ export const DEFAULT_SETTINGS: AppSettings = {
     models: {
       gemini: 'gemini-3.5-flash-lite',
       groq: 'llama-3.3-70b-versatile',
-      openai: 'gpt-4o-mini',
+      openai: 'gpt-6-luna',
       anthropic: 'claude-3-7-sonnet-latest',
       openrouter: 'anthropic/claude-3.7-sonnet',
-      ollama: 'llama3.2'
+      ollama: 'llama3.2',
+      custom: ''
     },
     ollamaBaseUrl: 'http://localhost:11434',
     openrouterCustomModel: 'anthropic/claude-3.7-sonnet',
+    customApis: [],
+    activeCustomApiId: '',
     geminiThinkingLevel: 'minimal',
     temperature: 0.3,
-    maxTokens: 1100,
+    maxTokens: 1400,
     autoFallback: true
   },
   persona: {
@@ -328,7 +444,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     yearsExperience: '4 years',
     targetRole: 'Senior Software Engineer',
     toneInstructions:
-      'Concise, natural, first-person spoken cadence. Avoid robotic corporate buzzwords.',
+      'Structured main points with bold keyword headings, crisp TL;DR, clear and concise.',
     avoidPhrases: 'synergy, leverage, delve, paradigm shift, tapestry',
     useOllamaEmbeddings: false,
     ollamaEmbeddingModel: 'nomic-embed-text'

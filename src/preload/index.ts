@@ -10,6 +10,9 @@ import type {
   CompanionSnapshot,
   CompanionStatus,
   ContextDocument,
+  CustomApiKeyStatus,
+  CustomApiProfile,
+  CustomApiTestResult,
   DeepgramStreamEvent,
   DisplayInfo,
   DocumentKind,
@@ -41,6 +44,18 @@ const api = {
     ipcRenderer.invoke('storage:get-key-statuses'),
   setApiKey: (provider: keyof ApiKeysPayload, value: string): Promise<ApiKeyStatus[]> =>
     ipcRenderer.invoke('storage:set-api-key', { provider, value }),
+  addApiKey: (provider: keyof ApiKeysPayload, value: string): Promise<ApiKeyStatus[]> =>
+    ipcRenderer.invoke('storage:add-api-key', { provider, value }),
+  removeApiKey: (provider: keyof ApiKeysPayload, index: number): Promise<ApiKeyStatus[]> =>
+    ipcRenderer.invoke('storage:remove-api-key', { provider, index }),
+  getCustomApiKeyStatuses: (): Promise<CustomApiKeyStatus[]> =>
+    ipcRenderer.invoke('storage:get-custom-key-statuses'),
+  setCustomApiKey: (id: string, value: string): Promise<CustomApiKeyStatus[]> =>
+    ipcRenderer.invoke('storage:set-custom-key', { id, value }),
+  addCustomApiKey: (id: string, value: string): Promise<CustomApiKeyStatus[]> =>
+    ipcRenderer.invoke('storage:add-custom-key', { id, value }),
+  removeCustomApiKey: (id: string, index: number): Promise<CustomApiKeyStatus[]> =>
+    ipcRenderer.invoke('storage:remove-custom-key', { id, index }),
   getSessions: (): Promise<InterviewSession[]> => ipcRenderer.invoke('storage:get-sessions'),
   saveSession: (session: InterviewSession): Promise<InterviewSession[]> =>
     ipcRenderer.invoke('storage:save-session', session),
@@ -112,6 +127,11 @@ const api = {
   // LLM Router & Streaming
   getOllamaTags: (baseUrl?: string): Promise<string[]> =>
     ipcRenderer.invoke('llm:ollama-tags', baseUrl),
+  testCustomApi: (
+    profile: CustomApiProfile,
+    apiKeyOverride?: string
+  ): Promise<CustomApiTestResult> =>
+    ipcRenderer.invoke('llm:test-custom-api', { profile, apiKeyOverride }),
   startLlmStream: (req: LLMStreamRequest): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('llm:stream-start', req),
   abortLlmStream: (requestId?: string): Promise<boolean> =>
@@ -141,6 +161,13 @@ const api = {
     ipcRenderer.invoke('window:set-opacity', opacity),
   setCompactMode: (compact: boolean): Promise<boolean> =>
     ipcRenderer.invoke('window:set-compact', compact),
+  getWindowBounds: (): Promise<{ x: number; y: number; width: number; height: number } | null> =>
+    ipcRenderer.invoke('window:get-bounds'),
+  setWindowSize: (
+    width: number,
+    height: number
+  ): Promise<{ width: number; height: number } | null> =>
+    ipcRenderer.invoke('window:set-size', { width, height }),
   minimizeWindow: (): Promise<boolean> => ipcRenderer.invoke('window:minimize'),
   hideWindow: (): Promise<boolean> => ipcRenderer.invoke('window:hide'),
 

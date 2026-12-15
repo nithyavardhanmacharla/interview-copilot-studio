@@ -1,9 +1,11 @@
 import { BrowserWindow, ipcMain } from 'electron'
 import type {
+  CustomApiProfile,
   InterviewSession,
   LLMStreamEvent,
   LLMStreamRequest
 } from '../../shared/types'
+import { testCustomApiConnection } from '../services/llm/custom'
 import { fetchOllamaTags } from '../services/llm/ollama'
 import { streamWithFailover, type LlmResolvedInfo } from '../services/llm/failover'
 import { parseDataUrl, type ChatTurn } from '../services/llm/types'
@@ -30,6 +32,18 @@ export function registerLlmHandlers(
     const settings = store.getSettings()
     return fetchOllamaTags(baseUrl || settings.llm.ollamaBaseUrl)
   })
+
+  ipcMain.handle(
+    'llm:test-custom-api',
+    async (
+      _ev,
+      payload: { profile: CustomApiProfile; apiKeyOverride?: string }
+    ) => {
+      const storedKey = payload.profile.id ? store.getCustomApiKey(payload.profile.id) : ''
+      const key = payload.apiKeyOverride?.trim() || storedKey
+      return testCustomApiConnection(payload.profile, key)
+    }
+  )
 
   ipcMain.handle('llm:stream-abort', (_ev, requestId?: string) => {
     if (requestId) {
@@ -63,12 +77,19 @@ export function registerLlmHandlers(
     let lastCompanionSyncAt = 0
 
     const settings = store.getSettings()
+    const activeCustom =
+      settings.llm.provider === 'custom'
+        ? settings.llm.customApis.find((a) => a.id === settings.llm.activeCustomApiId) ??
+          settings.llm.customApis[0]
+        : undefined
     let resolvedLlm: LlmResolvedInfo = {
       provider: settings.llm.provider,
       model:
         settings.llm.provider === 'openrouter'
           ? settings.llm.openrouterCustomModel.trim() || settings.llm.models.openrouter
-          : settings.llm.models[settings.llm.provider]
+          : settings.llm.provider === 'custom'
+            ? activeCustom?.model || ''
+            : settings.llm.models[settings.llm.provider]
     }
 
     // Retrieve top personal context chunks via local BM25 + TF-IDF
@@ -263,9 +284,26 @@ export function registerLlmHandlers(
       }
 
       const providerId = settings.llm.provider
+      const activeCustom =
+        providerId === 'custom'
+          ? settings.llm.customApis.find((a) => a.id === settings.llm.activeCustomApiId) ??
+            settings.llm.customApis[0]
+          : undefined
       const apiKey =
-        providerId === 'ollama' ? undefined : store.getApiKey(providerId)
-      if (!settings.llm.autoFallback && providerId !== 'ollama' && !apiKey) {
+        providerId === 'ollama'
+          ? undefined
+          : providerId === 'custom'
+            ? activeCustom
+              ? store.getCustomApiKey(activeCustom.id)
+              : undefined
+            : store.getApiKey(providerId)
+      const needsKey =
+        providerId === 'ollama'
+          ? false
+          : providerId === 'custom'
+            ? (activeCustom?.needsKey ?? true)
+            : true
+      if (!settings.llm.autoFallback && needsKey && !apiKey) {
         return false
       }
 

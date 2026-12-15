@@ -12,7 +12,7 @@ export const openaiWhisperProvider: STTBatchProvider = {
       apiKey: params.apiKey,
       audioBytes: params.audioBytes,
       mimeType: params.mimeType,
-      model: params.model || 'whisper-1',
+      model: params.model || 'gpt-transcribe',
       language: params.language
     })
   }

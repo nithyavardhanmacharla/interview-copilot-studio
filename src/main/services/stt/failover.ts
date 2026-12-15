@@ -21,11 +21,15 @@ export type LiveSttProviderId = 'gemini-live-transcribe' | 'deepgram'
 export interface BatchSttCandidate {
   provider: BatchSttProviderId
   model: string
+  apiKey?: string
+  keyIndex?: number
 }
 
 export interface LiveSttCandidate {
   provider: LiveSttProviderId
   model: string
+  apiKey?: string
+  keyIndex?: number
 }
 
 export interface BatchSttFailoverResult {
@@ -45,7 +49,7 @@ const BATCH_MODEL_FALLBACKS: Record<Exclude<BatchSttProviderId, 'local-whisper'>
     'gemini-3.8-flash'
   ],
   'groq-whisper': ['whisper-large-v3-turbo', 'whisper-large-v3'],
-  'openai-whisper': ['gpt-4o-mini-transcribe', 'gpt-4o-transcribe', 'whisper-1']
+  'openai-whisper': ['gpt-transcribe']
 }
 
 const LIVE_MODEL_FALLBACKS: Record<LiveSttProviderId, string[]> = {
@@ -88,17 +92,38 @@ function getBatchModel(store: LocalDataStore, provider: BatchSttProviderId): str
   }
 }
 
-function getBatchKey(store: LocalDataStore, provider: BatchSttProviderId): string {
+const sttKeyCursors = new Map<string, number>()
+
+function getBatchKeyPool(store: LocalDataStore, provider: BatchSttProviderId): string[] {
   switch (provider) {
     case 'groq-whisper':
-      return store.getApiKey('groq')
+      return store.getApiKeys('groq')
     case 'openai-whisper':
-      return store.getApiKey('openai')
+      return store.getApiKeys('openai')
     case 'gemini-transcribe':
-      return store.getApiKey('gemini')
+      return store.getApiKeys('gemini')
     case 'local-whisper':
-      return 'local'
+      return store.getApiKeys('customStt')
   }
+}
+
+function getLiveKeyPool(store: LocalDataStore, provider: LiveSttProviderId): string[] {
+  return provider === 'deepgram' ? store.getApiKeys('deepgram') : store.getApiKeys('gemini')
+}
+
+function rotatedSttKeyIndices(scope: string, count: number): number[] {
+  if (count <= 1) return count === 1 ? [0] : []
+  const start = sttKeyCursors.get(scope) ?? 0
+  sttKeyCursors.set(scope, (start + 1) % count)
+  const indices: number[] = []
+  for (let offset = 0; offset < count; offset++) {
+    indices.push((start + offset) % count)
+  }
+  return indices
+}
+
+function getBatchKey(store: LocalDataStore, provider: BatchSttProviderId): string {
+  return getBatchKeyPool(store, provider)[0] ?? ''
 }
 
 async function isLocalWhisperReachable(url: string): Promise<boolean> {
@@ -137,24 +162,29 @@ async function runSingleBatchStt(options: {
     case 'groq-whisper':
       return groqWhisperProvider.transcribe({
         ...common,
-        apiKey: store.getApiKey('groq')
+        apiKey: candidate.apiKey ?? store.getApiKey('groq')
       })
     case 'openai-whisper':
       return openaiWhisperProvider.transcribe({
         ...common,
-        apiKey: store.getApiKey('openai')
+        apiKey: candidate.apiKey ?? store.getApiKey('openai')
       })
     case 'gemini-transcribe':
       return geminiTranscribeProvider.transcribe({
         ...common,
-        apiKey: store.getApiKey('gemini')
+        apiKey: candidate.apiKey ?? store.getApiKey('gemini')
       })
     case 'local-whisper':
       return localWhisperProvider.transcribe({
         ...common,
+        apiKey: candidate.apiKey || store.getApiKey('customStt') || undefined,
         endpointUrl: settings.stt.localWhisperUrl
       })
   }
+}
+
+function getBatchCacheKey(c: BatchSttCandidate): string {
+  return `batch:${c.provider}:k${c.keyIndex ?? 0}:${c.model}`
 }
 
 async function buildBatchCandidates(
@@ -166,41 +196,73 @@ async function buildBatchCandidates(
     ? requestedProvider
     : 'groq-whisper'
   const primaryModel = getBatchModel(store, primaryProvider)
-  const primary: BatchSttCandidate = { provider: primaryProvider, model: primaryModel }
-
-  if (!settings.stt.autoFallback) {
-    return { primary, ordered: isBatchProvider(requestedProvider) ? [primary] : [] }
+  const primaryKeys = getBatchKeyPool(store, primaryProvider)
+  const primaryKeyIndices = rotatedSttKeyIndices(`batch:${primaryProvider}`, primaryKeys.length)
+  const primary: BatchSttCandidate = {
+    provider: primaryProvider,
+    model: primaryModel,
+    apiKey: primaryKeys[primaryKeyIndices[0] ?? 0],
+    keyIndex: primaryKeyIndices[0] ?? 0
   }
 
   const seen = new Set<string>()
   const list: BatchSttCandidate[] = []
 
-  const pushUnique = (provider: BatchSttProviderId, model: string): void => {
+  const pushUnique = (
+    provider: BatchSttProviderId,
+    model: string,
+    apiKey?: string,
+    keyIndex = 0
+  ): void => {
     if (!model) return
-    if (provider !== 'local-whisper' && !getBatchKey(store, provider)) return
-    const key = `batch:${provider}:${model}`
+    if (provider !== 'local-whisper' && !apiKey) return
+    const key = `batch:${provider}:k${keyIndex}:${model}`
     if (seen.has(key)) return
     seen.add(key)
-    list.push({ provider, model })
+    list.push({ provider, model, apiKey, keyIndex })
+  }
+
+  const pushAllKeys = (provider: BatchSttProviderId, model: string): void => {
+    const keys = getBatchKeyPool(store, provider)
+    if (provider === 'local-whisper' && keys.length === 0) {
+      pushUnique(provider, model, undefined, 0)
+      return
+    }
+    const indices = rotatedSttKeyIndices(`batch:${provider}`, keys.length)
+    for (const idx of indices) {
+      pushUnique(provider, model, keys[idx], idx)
+    }
   }
 
   if (isBatchProvider(requestedProvider)) {
-    if (primaryProvider === 'local-whisper' || getBatchKey(store, primaryProvider)) {
-      pushUnique(primaryProvider, primaryModel)
+    if (primaryProvider === 'local-whisper' || primaryKeys.length > 0) {
+      pushAllKeys(primaryProvider, primaryModel)
     }
+  }
 
-    if (primaryProvider !== 'local-whisper' && getBatchKey(store, primaryProvider)) {
-      for (const m of BATCH_MODEL_FALLBACKS[primaryProvider].slice(0, 4)) {
-        pushUnique(primaryProvider, m)
-      }
+  if (!settings.stt.autoFallback) {
+    return {
+      primary: isBatchProvider(requestedProvider) ? primary : null,
+      ordered:
+        list.length > 0
+          ? sttCooldowns.orderCandidates(list, getBatchCacheKey)
+          : isBatchProvider(requestedProvider)
+            ? [primary]
+            : []
+    }
+  }
+
+  if (isBatchProvider(requestedProvider) && primaryProvider !== 'local-whisper' && primaryKeys.length > 0) {
+    for (const m of BATCH_MODEL_FALLBACKS[primaryProvider].slice(0, 4)) {
+      pushAllKeys(primaryProvider, m)
     }
   }
 
   for (const altProvider of CROSS_BATCH_PROVIDER_ORDER) {
     if (!getBatchKey(store, altProvider)) continue
-    pushUnique(altProvider, getBatchModel(store, altProvider))
+    pushAllKeys(altProvider, getBatchModel(store, altProvider))
     for (const m of BATCH_MODEL_FALLBACKS[altProvider].slice(0, 2)) {
-      pushUnique(altProvider, m)
+      pushAllKeys(altProvider, m)
     }
   }
 
@@ -208,7 +270,7 @@ async function buildBatchCandidates(
     primaryProvider !== 'local-whisper' &&
     (await isLocalWhisperReachable(settings.stt.localWhisperUrl))
   ) {
-    pushUnique('local-whisper', settings.stt.localWhisperModel)
+    pushAllKeys('local-whisper', settings.stt.localWhisperModel)
   }
 
   if (list.length === 0) {
@@ -220,7 +282,7 @@ async function buildBatchCandidates(
 
   return {
     primary: isBatchProvider(requestedProvider) ? primary : list[0],
-    ordered: sttCooldowns.orderCandidates(list, (c) => `batch:${c.provider}:${c.model}`)
+    ordered: sttCooldowns.orderCandidates(list, getBatchCacheKey)
   }
 }
 
@@ -241,14 +303,16 @@ export async function transcribeWithFailover(options: {
     throw new Error('No batch STT provider or API key is configured.')
   }
 
-  const failedProvidersAuth = new Set<BatchSttProviderId>()
+  const failedAuthScopes = new Set<string>()
   const failures: string[] = []
   let firstFailureReason = ''
 
-  for (const candidate of ordered) {
-    if (failedProvidersAuth.has(candidate.provider)) continue
+  for (let i = 0; i < ordered.length; i++) {
+    const candidate = ordered[i]
+    const authScope = `${candidate.provider}:k${candidate.keyIndex ?? 0}`
+    if (failedAuthScopes.has(authScope)) continue
 
-    const cacheKey = `batch:${candidate.provider}:${candidate.model}`
+    const cacheKey = getBatchCacheKey(candidate)
     try {
       const text = await runSingleBatchStt({
         store: options.store,
@@ -261,7 +325,13 @@ export async function transcribeWithFailover(options: {
 
       const primaryId = primary ? `${primary.provider}/${primary.model}` : ''
       const activeId = `${candidate.provider}/${candidate.model}`
-      const switched = Boolean(primary && activeId !== primaryId)
+      const sameModelKeyRotation =
+        Boolean(primary) &&
+        candidate.provider === primary?.provider &&
+        candidate.model === primary?.model &&
+        (candidate.keyIndex ?? 0) !== (primary?.keyIndex ?? 0)
+      const switched = Boolean(primary && (activeId !== primaryId || sameModelKeyRotation))
+      const keyNum = (candidate.keyIndex ?? 0) + 1
 
       return {
         text,
@@ -269,9 +339,13 @@ export async function transcribeWithFailover(options: {
         model: candidate.model,
         ...(switched
           ? {
-              fallbackNotice: firstFailureReason
-                ? `Auto-switched STT: ${primaryId} (${firstFailureReason}) -> ${activeId}`
-                : `Auto-switched STT to ${activeId} (${primaryId} in cooldown)`
+              fallbackNotice: sameModelKeyRotation
+                ? firstFailureReason
+                  ? `Rotated STT key: ${activeId} -> Key #${keyNum} (${firstFailureReason})`
+                  : `Using ${activeId} Key #${keyNum} (primary key in cooldown)`
+                : firstFailureReason
+                  ? `Auto-switched STT: ${primaryId} (${firstFailureReason}) -> ${activeId}`
+                  : `Auto-switched STT to ${activeId} (${primaryId} in cooldown)`
             }
           : {})
       }
@@ -283,11 +357,19 @@ export async function transcribeWithFailover(options: {
       }
       sttCooldowns.markFailure(cacheKey, kind, shortErr)
       if (kind === 'auth') {
-        failedProvidersAuth.add(candidate.provider)
+        failedAuthScopes.add(authScope)
       }
       failures.push(`${candidate.provider}/${candidate.model}: ${shortErr}`)
 
-      if (!settings.stt.autoFallback) {
+      const nextHasSameModelKey = ordered
+        .slice(i + 1)
+        .some(
+          (c) =>
+            c.provider === primary?.provider &&
+            c.model === primary?.model &&
+            !failedAuthScopes.has(`${c.provider}:k${c.keyIndex ?? 0}`)
+        )
+      if (!settings.stt.autoFallback && !nextHasSameModelKey) {
         throw err
       }
     }
@@ -309,27 +391,31 @@ export function buildLiveSttCandidates(store: LocalDataStore): LiveSttCandidate[
       ? settings.stt.deepgramModel
       : settings.stt.geminiLiveModel
 
-  if (!settings.stt.autoFallback) {
-    return [{ provider: primaryProvider, model: primaryModel }]
-  }
-
   const seen = new Set<string>()
   const list: LiveSttCandidate[] = []
 
-  const pushUnique = (provider: LiveSttProviderId, model: string): void => {
+  const pushAllLiveKeys = (provider: LiveSttProviderId, model: string): void => {
     if (!model) return
-    const key = provider === 'deepgram' ? store.getApiKey('deepgram') : store.getApiKey('gemini')
-    if (!key) return
-    const id = `live:${provider}:${model}`
-    if (seen.has(id)) return
-    seen.add(id)
-    list.push({ provider, model })
+    const keys = getLiveKeyPool(store, provider)
+    const indices = rotatedSttKeyIndices(`live:${provider}`, keys.length)
+    for (const idx of indices) {
+      const id = `live:${provider}:k${idx}:${model}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      list.push({ provider, model, apiKey: keys[idx], keyIndex: idx })
+    }
   }
 
-  // Primary first (if key present), then same-provider models, then cross-live provider
-  pushUnique(primaryProvider, primaryModel)
+  pushAllLiveKeys(primaryProvider, primaryModel)
+
+  if (!settings.stt.autoFallback) {
+    return list.length > 0
+      ? sttCooldowns.orderCandidates(list, (c) => `live:${c.provider}:k${c.keyIndex ?? 0}:${c.model}`)
+      : [{ provider: primaryProvider, model: primaryModel, keyIndex: 0 }]
+  }
+
   for (const m of LIVE_MODEL_FALLBACKS[primaryProvider]) {
-    pushUnique(primaryProvider, m)
+    pushAllLiveKeys(primaryProvider, m)
   }
 
   const altProvider: LiveSttProviderId =
@@ -338,16 +424,19 @@ export function buildLiveSttCandidates(store: LocalDataStore): LiveSttCandidate[
     altProvider === 'deepgram'
       ? settings.stt.deepgramModel
       : settings.stt.geminiLiveModel
-  pushUnique(altProvider, altModel)
+  pushAllLiveKeys(altProvider, altModel)
   for (const m of LIVE_MODEL_FALLBACKS[altProvider].slice(0, 3)) {
-    pushUnique(altProvider, m)
+    pushAllLiveKeys(altProvider, m)
   }
 
   if (list.length === 0) {
-    return [{ provider: primaryProvider, model: primaryModel }]
+    return [{ provider: primaryProvider, model: primaryModel, keyIndex: 0 }]
   }
 
-  return sttCooldowns.orderCandidates(list, (c) => `live:${c.provider}:${c.model}`)
+  return sttCooldowns.orderCandidates(
+    list,
+    (c) => `live:${c.provider}:k${c.keyIndex ?? 0}:${c.model}`
+  )
 }
 
 export async function findHealthyBatchFallbackProvider(

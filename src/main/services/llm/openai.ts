@@ -8,7 +8,9 @@ export const openaiProvider: LLMProvider = {
       {
         providerLabel: 'OpenAI',
         endpoint: 'https://api.openai.com/v1/chat/completions',
-        isReasoningModel: (model) => /^o[134]/.test(model.trim())
+        isReasoningModel: (model) => /^(o[134]|gpt-5|gpt-6)/i.test(model.trim()),
+        resolveReasoningEffort: (model) =>
+          /^gpt-6.*luna/i.test(model.trim()) ? 'minimal' : 'low'
       },
       params
     )

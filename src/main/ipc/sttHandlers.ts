@@ -29,7 +29,7 @@ interface SpeakerLiveSession {
   activeProvider: LiveSttProviderId
   primaryId: string
   firstFailureReason: string
-  failedAuthProviders: Set<LiveSttProviderId>
+  failedAuthScopes: Set<string>
   lastSwitchNoticeSent?: string
 }
 
@@ -129,7 +129,9 @@ export function registerSttHandlers(
     const settings = store.getSettings()
     while (
       state.index < state.candidates.length &&
-      state.failedAuthProviders.has(state.candidates[state.index].provider)
+      state.failedAuthScopes.has(
+        `${state.candidates[state.index].provider}:k${state.candidates[state.index].keyIndex ?? 0}`
+      )
     ) {
       state.index++
     }
@@ -166,19 +168,31 @@ export function registerSttHandlers(
 
     const candidate = state.candidates[state.index]
     state.activeProvider = candidate.provider
-    const cacheKey = `live:${candidate.provider}:${candidate.model}`
+    const authScope = `${candidate.provider}:k${candidate.keyIndex ?? 0}`
+    const cacheKey = `live:${candidate.provider}:k${candidate.keyIndex ?? 0}:${candidate.model}`
     const candidateId = `${candidate.provider}/${candidate.model}`
+    const keyNum = (candidate.keyIndex ?? 0) + 1
+    const sameModelKeyRotation =
+      candidateId === state.primaryId && (candidate.keyIndex ?? 0) !== 0
+    const noticeId = `${candidateId}:k${keyNum}`
 
     const maybeEmitSwitchNotice = (ev: LiveTranscriptEvent): LiveTranscriptEvent => {
-      if (candidateId === state.primaryId || state.lastSwitchNoticeSent === candidateId) {
+      if (
+        (candidateId === state.primaryId && !sameModelKeyRotation) ||
+        state.lastSwitchNoticeSent === noticeId
+      ) {
         return ev
       }
-      state.lastSwitchNoticeSent = candidateId
+      state.lastSwitchNoticeSent = noticeId
       return {
         ...ev,
-        fallbackNotice: state.firstFailureReason
-          ? `Auto-switched Live STT: ${state.primaryId} (${state.firstFailureReason}) -> ${candidateId}`
-          : `Auto-switched Live STT to ${candidateId} (${state.primaryId} in cooldown)`
+        fallbackNotice: sameModelKeyRotation
+          ? state.firstFailureReason
+            ? `Rotated Live STT key: ${candidateId} -> Key #${keyNum} (${state.firstFailureReason})`
+            : `Using ${candidateId} Key #${keyNum}`
+          : state.firstFailureReason
+            ? `Auto-switched Live STT: ${state.primaryId} (${state.firstFailureReason}) -> ${candidateId}`
+            : `Auto-switched Live STT to ${candidateId} (${state.primaryId} in cooldown)`
       }
     }
 
@@ -193,10 +207,18 @@ export function registerSttHandlers(
       }
       sttCooldowns.markFailure(cacheKey, kind, shortErr)
       if (kind === 'auth') {
-        state.failedAuthProviders.add(candidate.provider)
+        state.failedAuthScopes.add(authScope)
       }
 
-      if (!settings.stt.autoFallback) {
+      const nextHasSameKey = state.candidates
+        .slice(state.index + 1)
+        .some(
+          (c) =>
+            `${c.provider}/${c.model}` === state.primaryId &&
+            !state.failedAuthScopes.has(`${c.provider}:k${c.keyIndex ?? 0}`)
+        )
+
+      if (!settings.stt.autoFallback && !nextHasSameKey) {
         emitLiveEvent({
           speaker,
           text: '',
@@ -233,7 +255,7 @@ export function registerSttHandlers(
       deepgram.stopChannel(speaker)
       await geminiLive.startChannel({
         speaker,
-        apiKey: store.getApiKey('gemini'),
+        apiKey: candidate.apiKey ?? store.getApiKey('gemini'),
         model: candidate.model,
         language: settings.stt.language,
         onSuccess: () => sttCooldowns.markSuccess(cacheKey),
@@ -247,7 +269,7 @@ export function registerSttHandlers(
     geminiLive.stopChannel(speaker)
     deepgram.startChannel({
       speaker,
-      apiKey: store.getApiKey('deepgram'),
+      apiKey: candidate.apiKey ?? store.getApiKey('deepgram'),
       model: candidate.model,
       language: settings.stt.language,
       diarize: settings.stt.enableDiarization,
@@ -277,7 +299,7 @@ export function registerSttHandlers(
       activeProvider: primaryProvider,
       primaryId: `${primaryProvider}/${primaryModel}`,
       firstFailureReason: '',
-      failedAuthProviders: new Set()
+      failedAuthScopes: new Set()
     }
     liveStates.set(speaker, state)
     await connectLiveAttempt(speaker, state)

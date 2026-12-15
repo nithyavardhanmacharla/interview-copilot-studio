@@ -44,10 +44,7 @@ export async function postMultipartTranscription(options: {
   if (cleanLang && cleanLang.toLowerCase() !== 'auto') {
     form.append('language', cleanLang)
   }
-  form.append(
-    'response_format',
-    options.model === 'gpt-4o-transcribe-diarize' ? 'diarized_json' : 'json'
-  )
+  form.append('response_format', 'json')
 
   const headers: Record<string, string> = {}
   if (options.apiKey) {

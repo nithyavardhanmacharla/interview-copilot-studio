@@ -17,6 +17,52 @@ export type LLMProviderId =
   | 'anthropic'
   | 'openrouter'
   | 'ollama'
+  | 'custom'
+
+export type CustomApiProtocol = 'openai-chat' | 'anthropic-messages'
+
+export interface CustomApiProfile {
+  id: string
+  name: string
+  protocol: CustomApiProtocol
+  baseUrl: string
+  model: string
+  supportsVision: boolean
+  needsKey: boolean
+  headersJson?: string
+}
+
+export interface ApiKeySlotPreview {
+  index: number
+  maskedPreview: string
+}
+
+export interface ApiKeyStatus {
+  provider: keyof ApiKeysPayload
+  configured: boolean
+  maskedPreview: string
+  encryptionAvailable: boolean
+  keyCount: number
+  keys: ApiKeySlotPreview[]
+}
+
+export interface CustomApiKeyStatus {
+  id: string
+  configured: boolean
+  maskedPreview: string
+  encryptionAvailable: boolean
+  keyCount: number
+  keys: ApiKeySlotPreview[]
+}
+
+export interface CustomApiTestResult {
+  ok: boolean
+  latencyMs?: number
+  resolvedUrl?: string
+  sampleReply?: string
+  availableModels?: string[]
+  error?: string
+}
 
 export type STTProviderId =
   | 'groq-whisper'
@@ -69,13 +115,7 @@ export interface ApiKeysPayload {
   anthropic?: string
   openrouter?: string
   deepgram?: string
-}
-
-export interface ApiKeyStatus {
-  provider: keyof ApiKeysPayload
-  configured: boolean
-  maskedPreview: string
-  encryptionAvailable: boolean
+  customStt?: string
 }
 
 export interface AudioSettings {
@@ -111,6 +151,8 @@ export interface LLMSettings {
   models: Record<LLMProviderId, string>
   ollamaBaseUrl: string
   openrouterCustomModel: string
+  customApis: CustomApiProfile[]
+  activeCustomApiId: string
   geminiThinkingLevel: GeminiThinkingLevel
   temperature: number
   maxTokens: number

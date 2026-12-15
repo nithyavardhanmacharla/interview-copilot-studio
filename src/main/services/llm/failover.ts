@@ -1,5 +1,9 @@
 import { LLM_PROVIDERS } from '../../../shared/constants'
-import type { GeminiThinkingLevel, LLMProviderId } from '../../../shared/types'
+import type {
+  CustomApiProfile,
+  GeminiThinkingLevel,
+  LLMProviderId
+} from '../../../shared/types'
 import type { LocalDataStore } from '../../ipc/storageHandlers'
 import {
   classifyProviderError,
@@ -15,6 +19,8 @@ export interface LlmCandidate {
   provider: LLMProviderId
   model: string
   apiKey?: string
+  keyIndex?: number
+  customProfile?: CustomApiProfile
 }
 
 export interface LlmResolvedInfo {
@@ -34,7 +40,10 @@ export interface LlmAttemptInfo {
   reason?: string
 }
 
-const SAME_PROVIDER_LLM_FALLBACKS: Record<Exclude<LLMProviderId, 'ollama'>, string[]> = {
+const SAME_PROVIDER_LLM_FALLBACKS: Record<
+  Exclude<LLMProviderId, 'ollama' | 'custom'>,
+  string[]
+> = {
   gemini: [
     'gemini-3.5-flash-lite',
     'gemini-3.6-flash',
@@ -44,12 +53,12 @@ const SAME_PROVIDER_LLM_FALLBACKS: Record<Exclude<LLMProviderId, 'ollama'>, stri
     'gemini-2.5-flash'
   ],
   groq: ['llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct'],
-  openai: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
+  openai: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-5.6-luna'],
   anthropic: ['claude-3-5-haiku-latest', 'claude-3-7-sonnet-latest'],
-  openrouter: ['google/gemini-2.5-flash', 'openai/gpt-4o-mini', 'anthropic/claude-3.7-sonnet']
+  openrouter: ['google/gemini-2.5-flash', 'openai/gpt-6-luna', 'anthropic/claude-3.7-sonnet']
 }
 
-const CLOUD_PROVIDER_ORDER: Exclude<LLMProviderId, 'ollama'>[] = [
+const CLOUD_PROVIDER_ORDER: Exclude<LLMProviderId, 'ollama' | 'custom'>[] = [
   'groq',
   'gemini',
   'openai',
@@ -92,7 +101,49 @@ export function resetFailoverOllamaCache(): void {
   ollamaCache = null
 }
 
-function isVisionCompatible(provider: LLMProviderId, model: string): boolean {
+const llmKeyCursors = new Map<string, number>()
+
+export function resetLlmKeyRotationCursors(): void {
+  llmKeyCursors.clear()
+}
+
+function readBuiltInKeyPool(store: LocalDataStore, provider: Exclude<LLMProviderId, 'ollama' | 'custom'>): string[] {
+  const pool =
+    typeof (store as unknown as { getApiKeys?: (p: string) => string[] }).getApiKeys === 'function'
+      ? store.getApiKeys(provider)
+      : []
+  if (pool.length > 0) return pool
+  const single = store.getApiKey(provider)
+  return single ? [single] : []
+}
+
+function readCustomKeyPool(store: LocalDataStore, profileId: string): string[] {
+  const s = store as unknown as {
+    getCustomApiKeys?: (id: string) => string[]
+    getCustomApiKey?: (id: string) => string
+  }
+  const pool = typeof s.getCustomApiKeys === 'function' ? s.getCustomApiKeys(profileId) : []
+  if (pool.length > 0) return pool
+  const single = typeof s.getCustomApiKey === 'function' ? s.getCustomApiKey(profileId) : ''
+  return single ? [single] : []
+}
+
+function rotatedKeyIndices(scope: string, count: number): number[] {
+  if (count <= 1) return count === 1 ? [0] : []
+  const start = llmKeyCursors.get(scope) ?? 0
+  llmKeyCursors.set(scope, (start + 1) % count)
+  const indices: number[] = []
+  for (let offset = 0; offset < count; offset++) {
+    indices.push((start + offset) % count)
+  }
+  return indices
+}
+
+function isVisionCompatible(
+  provider: LLMProviderId,
+  model: string,
+  customProfile?: CustomApiProfile
+): boolean {
   const lower = model.toLowerCase()
   switch (provider) {
     case 'gemini':
@@ -101,11 +152,13 @@ function isVisionCompatible(provider: LLMProviderId, model: string): boolean {
     case 'groq':
       return lower.includes('scout') || lower.includes('vision') || lower.includes('llama-4')
     case 'openai':
-      return !lower.startsWith('o3-mini')
+      return !lower.startsWith('o3-') && !lower.startsWith('o1')
     case 'openrouter':
       return !lower.includes('deepseek-chat')
     case 'ollama':
       return /(vl|vision|llava|minicpm|gemma3)/.test(lower)
+    case 'custom':
+      return customProfile?.supportsVision ?? false
   }
 }
 
@@ -117,11 +170,35 @@ function getConfiguredModel(
   if (providerId === 'openrouter') {
     return settings.llm.openrouterCustomModel.trim() || settings.llm.models.openrouter
   }
+  if (providerId === 'custom') {
+    const active =
+      settings.llm.customApis.find((a) => a.id === settings.llm.activeCustomApiId) ??
+      settings.llm.customApis[0]
+    return active?.model || ''
+  }
   return (
     settings.llm.models[providerId] ||
     LLM_PROVIDERS.find((p) => p.id === providerId)?.models[0] ||
     ''
   )
+}
+
+function getCandidateCacheKey(c: LlmCandidate): string {
+  const k = c.keyIndex ?? 0
+  return c.customProfile
+    ? `custom:${c.customProfile.id}:k${k}:${c.model}`
+    : `${c.provider}:k${k}:${c.model}`
+}
+
+function getCandidateAuthScope(c: LlmCandidate): string {
+  const k = c.keyIndex ?? 0
+  return c.customProfile ? `custom:${c.customProfile.id}:k${k}` : `${c.provider}:k${k}`
+}
+
+function isCustomCandidateReady(c: LlmCandidate): boolean {
+  const p = c.customProfile
+  if (!p || !p.baseUrl.trim() || !c.model.trim()) return false
+  return !p.needsKey || Boolean(c.apiKey?.trim())
 }
 
 export async function buildLlmCandidates(
@@ -136,19 +213,43 @@ export async function buildLlmCandidates(
   const includeCrossProvider = options?.includeCrossProvider ?? true
   const settings = store.getSettings()
   const primaryProvider = settings.llm.provider
+  const customApis = settings.llm.customApis ?? []
+  const activeCustomProfile =
+    primaryProvider === 'custom'
+      ? customApis.find((a) => a.id === settings.llm.activeCustomApiId) ?? customApis[0]
+      : undefined
+
   const primaryModel =
     options?.preferredModelOverride || getConfiguredModel(store, primaryProvider)
-  const primaryKey =
-    primaryProvider === 'ollama' ? undefined : store.getApiKey(primaryProvider)
+
+  const primaryKeys =
+    primaryProvider === 'ollama'
+      ? []
+      : primaryProvider === 'custom'
+        ? activeCustomProfile
+          ? readCustomKeyPool(store, activeCustomProfile.id)
+          : []
+        : readBuiltInKeyPool(store, primaryProvider)
+
+  const primaryKeyIndices =
+    primaryKeys.length > 0
+      ? rotatedKeyIndices(
+          primaryProvider === 'custom'
+            ? `custom:${activeCustomProfile?.id ?? 'default'}`
+            : primaryProvider,
+          primaryKeys.length
+        )
+      : []
+
+  const firstKeyIdx = primaryKeyIndices[0] ?? 0
+  const primaryKey = primaryKeys[firstKeyIdx]
 
   const primary: LlmCandidate = {
     provider: primaryProvider,
     model: primaryModel,
-    apiKey: primaryKey
-  }
-
-  if (!settings.llm.autoFallback) {
-    return { primary, ordered: [primary] }
+    apiKey: primaryKey,
+    keyIndex: firstKeyIdx,
+    customProfile: activeCustomProfile
   }
 
   const seen = new Set<string>()
@@ -156,19 +257,103 @@ export async function buildLlmCandidates(
 
   const pushUnique = (candidate: LlmCandidate, allowNonVision = false): void => {
     if (!candidate.model) return
-    if (candidate.provider !== 'ollama' && !candidate.apiKey) return
-    if (!allowNonVision && hasImages && !isVisionCompatible(candidate.provider, candidate.model)) {
+    if (candidate.provider === 'custom') {
+      if (!isCustomCandidateReady(candidate)) return
+    } else if (candidate.provider !== 'ollama' && !candidate.apiKey) {
       return
     }
-    const key = `${candidate.provider}:${candidate.model}`
+    if (
+      !allowNonVision &&
+      hasImages &&
+      !isVisionCompatible(candidate.provider, candidate.model, candidate.customProfile)
+    ) {
+      return
+    }
+    const key = getCandidateCacheKey(candidate)
     if (seen.has(key)) return
     seen.add(key)
     list.push(candidate)
   }
 
-  // Always allow user's explicit primary pick as first logical candidate (ordered below if cooled down)
-  if (primaryProvider === 'ollama' || primaryKey) {
+  const pushAllKeysForModel = (
+    provider: Exclude<LLMProviderId, 'ollama' | 'custom'>,
+    model: string,
+    keys: string[],
+    orderIndices: number[],
+    allowNonVision = false
+  ): void => {
+    for (const idx of orderIndices) {
+      pushUnique(
+        {
+          provider,
+          model,
+          apiKey: keys[idx],
+          keyIndex: idx
+        },
+        allowNonVision
+      )
+    }
+  }
+
+  const pushAllKeysForCustom = (
+    profile: CustomApiProfile,
+    allowNonVision = false,
+    orderIndices?: number[]
+  ): void => {
+    const keys = readCustomKeyPool(store, profile.id)
+    if (keys.length === 0) {
+      if (!profile.needsKey) {
+        pushUnique(
+          {
+            provider: 'custom',
+            model: profile.model,
+            keyIndex: 0,
+            customProfile: profile
+          },
+          allowNonVision
+        )
+      }
+      return
+    }
+    const order = orderIndices ?? rotatedKeyIndices(`custom:${profile.id}`, keys.length)
+    for (const idx of order) {
+      pushUnique(
+        {
+          provider: 'custom',
+          model: profile.model,
+          apiKey: keys[idx],
+          keyIndex: idx,
+          customProfile: profile
+        },
+        allowNonVision
+      )
+    }
+  }
+
+  // Primary model across ALL saved keys for the active provider comes FIRST (so 429/quota
+  // rotates seamlessly to Key #2/#3 on the exact same model before downgrading models!)
+  if (primaryProvider === 'ollama') {
     pushUnique(primary, true)
+  } else if (primaryProvider === 'custom') {
+    if (activeCustomProfile) {
+      pushAllKeysForCustom(
+        { ...activeCustomProfile, model: primaryModel || activeCustomProfile.model },
+        true,
+        primaryKeyIndices
+      )
+    }
+  } else if (primaryKeys.length > 0) {
+    pushAllKeysForModel(primaryProvider, primaryModel, primaryKeys, primaryKeyIndices, true)
+  }
+
+  if (!settings.llm.autoFallback) {
+    return {
+      primary,
+      ordered:
+        list.length > 0
+          ? llmCooldowns.orderCandidates(list, getCandidateCacheKey)
+          : [primary]
+    }
   }
 
   // 1. Same-provider alternative models
@@ -185,11 +370,19 @@ export async function buildLlmCandidates(
         ]
       : tags
     for (const tag of orderedTags.slice(0, 4)) {
-      pushUnique({ provider: 'ollama', model: tag }, true)
+      pushUnique({ provider: 'ollama', model: tag, keyIndex: 0 }, true)
     }
-  } else if (primaryKey) {
+  } else if (primaryProvider === 'custom') {
+    for (const profile of customApis) {
+      pushAllKeysForCustom(
+        profile,
+        false,
+        profile.id === activeCustomProfile?.id ? primaryKeyIndices : undefined
+      )
+    }
+  } else if (primaryKeys.length > 0) {
     for (const m of SAME_PROVIDER_LLM_FALLBACKS[primaryProvider].slice(0, 4)) {
-      pushUnique({ provider: primaryProvider, model: m, apiKey: primaryKey })
+      pushAllKeysForModel(primaryProvider, m, primaryKeys, primaryKeyIndices)
     }
   }
 
@@ -198,13 +391,20 @@ export async function buildLlmCandidates(
   if (includeCrossProvider) {
     for (const altProvider of CLOUD_PROVIDER_ORDER) {
       if (altProvider === primaryProvider) continue
-      const altKey = store.getApiKey(altProvider)
-      if (!altKey) continue
+      const altKeys = readBuiltInKeyPool(store, altProvider)
+      if (altKeys.length === 0) continue
+      const altIndices = rotatedKeyIndices(altProvider, altKeys.length)
 
       const configured = getConfiguredModel(store, altProvider)
-      pushUnique({ provider: altProvider, model: configured, apiKey: altKey })
+      pushAllKeysForModel(altProvider, configured, altKeys, altIndices)
       for (const m of SAME_PROVIDER_LLM_FALLBACKS[altProvider].slice(0, 2)) {
-        pushUnique({ provider: altProvider, model: m, apiKey: altKey })
+        pushAllKeysForModel(altProvider, m, altKeys, altIndices)
+      }
+    }
+
+    if (primaryProvider !== 'custom') {
+      for (const profile of customApis) {
+        pushAllKeysForCustom(profile)
       }
     }
   }
@@ -216,7 +416,7 @@ export async function buildLlmCandidates(
 
   return {
     primary,
-    ordered: llmCooldowns.orderCandidates(list, (c) => `${c.provider}:${c.model}`)
+    ordered: llmCooldowns.orderCandidates(list, getCandidateCacheKey)
   }
 }
 
@@ -299,9 +499,12 @@ export async function streamWithFailover(options: {
     fetchTagsFn: options.fetchTagsFn
   })
 
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 6)
-  const failedProvidersAuth = new Set<LLMProviderId>()
-  const seenKeys = new Set(ordered.map((c) => `${c.provider}:${c.model}`))
+  const maxAttempts = Math.max(
+    1,
+    options.maxAttempts ?? Math.min(16, Math.max(8, ordered.length))
+  )
+  const failedAuthScopes = new Set<string>()
+  const seenKeys = new Set(ordered.map(getCandidateCacheKey))
   const failures: string[] = []
   let firstFailureReason = ''
 
@@ -316,7 +519,7 @@ export async function streamWithFailover(options: {
       if (options.streamParams.signal?.aborted) {
         throw new Error('Request aborted')
       }
-      if (failedProvidersAuth.has(candidate.provider)) {
+      if (failedAuthScopes.has(getCandidateAuthScope(candidate))) {
         continue
       }
       if (localIndex >= maxAttempts) {
@@ -326,18 +529,39 @@ export async function streamWithFailover(options: {
       const attemptNum = localIndex + 1
       localIndex++
 
-      const cacheKey = `${candidate.provider}:${candidate.model}`
-      const primaryKey = `${primary.provider}:${primary.model}`
+      const cacheKey = getCandidateCacheKey(candidate)
+      const primaryKey = getCandidateCacheKey(primary)
       const switched = cacheKey !== primaryKey
+      const sameModelKeyRotation =
+        switched &&
+        candidate.provider === primary.provider &&
+        candidate.model === primary.model &&
+        candidate.customProfile?.id === primary.customProfile?.id
+      const keyNum = (candidate.keyIndex ?? 0) + 1
+      const targetLabel = candidate.customProfile
+        ? `${candidate.customProfile.name}/${candidate.model}`
+        : `${candidate.provider}/${candidate.model}`
+      const primaryLabel = primary.customProfile
+        ? `${primary.customProfile.name}/${primary.model}`
+        : `${primary.provider}/${primary.model}`
       let emittedAny = false
 
+      const hasNextSameModelKey = (): boolean =>
+        candidates
+          .slice(i + 1)
+          .some(
+            (c) =>
+              c.provider === primary.provider &&
+              c.model === primary.model &&
+              c.customProfile?.id === primary.customProfile?.id &&
+              !failedAuthScopes.has(getCandidateAuthScope(c))
+          )
       const hasMoreCloudCandidates = candidates
         .slice(i + 1)
-        .some((c) => !failedProvidersAuth.has(c.provider))
+        .some((c) => !failedAuthScopes.has(getCandidateAuthScope(c)))
       const hasMoreCandidates =
         localIndex < maxAttempts &&
-        settings.llm.autoFallback &&
-        hasMoreCloudCandidates
+        (settings.llm.autoFallback ? hasMoreCloudCandidates : hasNextSameModelKey())
 
       options.onAttempt?.({
         provider: candidate.provider,
@@ -347,8 +571,10 @@ export async function streamWithFailover(options: {
         isFallback: switched,
         ...(switched
           ? {
-              switchedFrom: primaryKey,
-              reason: firstFailureReason || `${primaryKey} in cooldown`
+              switchedFrom: primaryLabel,
+              reason:
+                firstFailureReason ||
+                (sameModelKeyRotation ? `Key cooldown -> Key #${keyNum}` : `${primaryLabel} in cooldown`)
             }
           : {})
       })
@@ -358,10 +584,14 @@ export async function streamWithFailover(options: {
         model: candidate.model,
         ...(switched
           ? {
-              switchedFrom: primaryKey,
-              fallbackNotice: firstFailureReason
-                ? `Auto-switched LLM: ${primaryKey} (${firstFailureReason}) -> ${cacheKey}`
-                : `Auto-switched LLM to ${cacheKey} (${primaryKey} in cooldown)`
+              switchedFrom: primaryLabel,
+              fallbackNotice: sameModelKeyRotation
+                ? firstFailureReason
+                  ? `Rotated API key: ${targetLabel} -> Key #${keyNum} (${firstFailureReason})`
+                  : `Using ${targetLabel} Key #${keyNum} (primary key in cooldown)`
+                : firstFailureReason
+                  ? `Auto-switched LLM: ${primaryLabel} (${firstFailureReason}) -> ${targetLabel}`
+                  : `Auto-switched LLM to ${targetLabel} (${primaryLabel} in cooldown)`
             }
           : {})
       }
@@ -408,7 +638,8 @@ export async function streamWithFailover(options: {
           signal: attemptController.signal,
           model: candidate.model,
           apiKey: candidate.apiKey,
-          baseUrl: settings.llm.ollamaBaseUrl,
+          baseUrl: candidate.customProfile?.baseUrl ?? settings.llm.ollamaBaseUrl,
+          customProfile: candidate.customProfile,
           onDelta: (chunk: string) => {
             if (!chunk || timedOutBeforeFirstToken || attemptController.signal.aborted) {
               return
@@ -453,11 +684,11 @@ export async function streamWithFailover(options: {
         }
         llmCooldowns.markFailure(cacheKey, kind, shortErr)
         if (kind === 'auth') {
-          failedProvidersAuth.add(candidate.provider)
+          failedAuthScopes.add(getCandidateAuthScope(candidate))
         }
-        failures.push(`${cacheKey}: ${shortErr}`)
+        failures.push(`${targetLabel}: ${shortErr}`)
 
-        if (!settings.llm.autoFallback) {
+        if (!settings.llm.autoFallback && !hasNextSameModelKey()) {
           throw err
         }
       } finally {

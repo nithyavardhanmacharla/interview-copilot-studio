@@ -58,21 +58,36 @@ const TABS: { id: ActiveTab; label: string; icon: React.ReactNode }[] = [
 export const ModeSelector: React.FC = () => {
   const mode = useAppStore((s) => s.mode)
   const activeTab = useAppStore((s) => s.activeTab)
+  const focusMode = useAppStore((s) => s.focusMode)
   const settings = useAppStore((s) => s.settings)
   const keyStatuses = useAppStore((s) => s.keyStatuses)
+  const customKeyStatuses = useAppStore((s) => s.customKeyStatuses)
   const documents = useAppStore((s) => s.documents)
   const transcriptCount = useAppStore((s) => s.transcript.length)
   const setMode = useAppStore((s) => s.setMode)
   const setActiveTab = useAppStore((s) => s.setActiveTab)
 
+  if (focusMode && activeTab === 'live') {
+    return null
+  }
+
+  const activeCustomApi =
+    settings.llm.provider === 'custom'
+      ? settings.llm.customApis.find((a) => a.id === settings.llm.activeCustomApiId) ??
+        settings.llm.customApis[0]
+      : undefined
   const needsLlmKey =
-    settings.llm.provider !== 'ollama' &&
-    !(keyStatuses.find((k) => k.provider === settings.llm.provider)?.configured ?? false)
+    settings.llm.provider === 'custom'
+      ? !activeCustomApi ||
+        (activeCustomApi.needsKey &&
+          !(customKeyStatuses.find((k) => k.id === activeCustomApi.id)?.configured ?? false))
+      : settings.llm.provider !== 'ollama' &&
+        !(keyStatuses.find((k) => k.provider === settings.llm.provider)?.configured ?? false)
 
   return (
-    <div className="flex flex-col gap-1.5 border-b border-white/10 bg-slate-950/60 px-3 py-1.5">
+    <div className="flex flex-col gap-1 border-b border-white/10 bg-slate-950/60 px-2.5 py-1">
       {/* Main Tabs */}
-      <div className="flex items-center gap-1 overflow-x-auto">
+      <div className="no-scrollbar flex items-center gap-0.5 overflow-x-auto">
         {TABS.map((t) => {
           const active = activeTab === t.id
           return (
@@ -84,7 +99,7 @@ export const ModeSelector: React.FC = () => {
                   setMode('technical')
                 }
               }}
-              className={`relative flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+              className={`relative flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
                 active
                   ? 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/35'
                   : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
@@ -116,10 +131,7 @@ export const ModeSelector: React.FC = () => {
 
       {/* Interview Answer Format Pills */}
       {(activeTab === 'live' || activeTab === 'transcript') && (
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Style
-          </span>
+        <div className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto">
           {MODES.map((m) => {
             const active = mode === m.id
             return (
@@ -127,7 +139,7 @@ export const ModeSelector: React.FC = () => {
                 key={m.id}
                 title={m.hint}
                 onClick={() => setMode(m.id)}
-                className={`flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
+                className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition ${
                   active
                     ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
                     : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'

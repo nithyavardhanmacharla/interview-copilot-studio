@@ -1,5 +1,6 @@
 import type { LLMProviderId } from '../../../shared/types'
 import { anthropicProvider } from './anthropic'
+import { customProvider } from './custom'
 import { geminiProvider } from './gemini'
 import { groqProvider } from './groq'
 import { ollamaProvider } from './ollama'
@@ -13,7 +14,8 @@ const PROVIDERS: Record<LLMProviderId, LLMProvider> = {
   openai: openaiProvider,
   anthropic: anthropicProvider,
   openrouter: openrouterProvider,
-  ollama: ollamaProvider
+  ollama: ollamaProvider,
+  custom: customProvider
 }
 
 export async function streamFromProvider(

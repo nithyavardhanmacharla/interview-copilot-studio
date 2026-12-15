@@ -3,15 +3,18 @@ import type { LLMStreamParams } from './types'
 interface OpenAICompatibleConfig {
   providerLabel: string
   endpoint: string
+  allowEmptyKey?: boolean
   extraHeaders?: Record<string, string>
   isReasoningModel?: (model: string) => boolean
+  resolveReasoningEffort?: (model: string, params: LLMStreamParams) => string | undefined
 }
 
 export async function streamOpenAICompatible(
   config: OpenAICompatibleConfig,
   params: LLMStreamParams
 ): Promise<void> {
-  if (!params.apiKey) {
+  const apiKey = params.apiKey?.trim() || ''
+  if (!apiKey && !config.allowEmptyKey) {
     throw new Error(`${config.providerLabel} API key is not configured. Add it in Settings.`)
   }
 
@@ -44,19 +47,28 @@ export async function streamOpenAICompatible(
   }
 
   if (reasoning) {
-    body.max_completion_tokens = params.maxTokens
+    const effort = config.resolveReasoningEffort?.(params.model, params)
+    body.max_completion_tokens =
+      effort && effort !== 'none' && effort !== 'minimal'
+        ? Math.max(params.maxTokens, 4096)
+        : params.maxTokens
+    if (effort) {
+      body.reasoning_effort = effort
+    }
   } else {
     body.temperature = params.temperature
     body.max_tokens = params.maxTokens
   }
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    ...(config.extraHeaders ?? {})
+  }
+
   const response = await fetch(config.endpoint, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`,
-      ...(config.extraHeaders ?? {})
-    },
+    headers,
     body: JSON.stringify(body),
     signal: params.signal
   })

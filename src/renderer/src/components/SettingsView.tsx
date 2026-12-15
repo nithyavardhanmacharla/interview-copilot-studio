@@ -11,15 +11,22 @@ import {
   KeyRound,
   Keyboard,
   MonitorSmartphone,
+  Pencil,
+  Plug,
+  Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Trash2,
   Volume2,
   Wifi,
+  X,
   XCircle
 } from 'lucide-react'
 import {
+  CUSTOM_API_PRESETS,
+  type CustomApiPreset,
   DEFAULT_HOTKEYS,
   HOTKEY_LABELS,
   LLM_PROVIDERS,
@@ -29,6 +36,10 @@ import {
 } from '../../../shared/constants'
 import type {
   ApiKeysPayload,
+  ApiKeySlotPreview,
+  CustomApiProfile,
+  CustomApiProtocol,
+  CustomApiTestResult,
   DisplayInfo,
   GeminiThinkingLevel,
   HotkeyAction,
@@ -64,7 +75,7 @@ const STT_MODEL_FIELD_MAP: Record<
 const KEY_FIELDS: { id: keyof ApiKeysPayload; label: string; placeholder: string; note: string }[] = [
   { id: 'gemini', label: 'Google Gemini', placeholder: 'AIza...', note: 'Primary AI + Gemini Transcribe' },
   { id: 'groq', label: 'Groq Cloud', placeholder: 'gsk_...', note: 'Ultra-fast AI + Whisper STT' },
-  { id: 'openai', label: 'OpenAI', placeholder: 'sk-...', note: 'GPT-4o + Whisper STT' },
+  { id: 'openai', label: 'OpenAI', placeholder: 'sk-...', note: 'GPT-6 / 5.6 + GPT-Transcribe' },
   { id: 'anthropic', label: 'Anthropic Claude', placeholder: 'sk-ant-...', note: 'Claude Sonnet / Haiku' },
   { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-...', note: 'Multi-model gateway' },
   { id: 'deepgram', label: 'Deepgram', placeholder: 'dg_...', note: 'Live streaming STT' }
@@ -99,9 +110,113 @@ function eventToAccelerator(e: React.KeyboardEvent): string | null {
   return [...mods, normalizedKey].join('+')
 }
 
+function normalizeMultiLinePaste(e: React.ClipboardEvent<HTMLInputElement>, apply: (v: string) => void): void {
+  const text = e.clipboardData?.getData('text')
+  if (text && /[\r\n]/.test(text)) {
+    e.preventDefault()
+    const normalized = text
+      .split(/[\r\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(', ')
+    apply(normalized)
+  }
+}
+
+const KeyChipList: React.FC<{
+  keys: ApiKeySlotPreview[]
+  onRemoveIndex: (index: number) => Promise<void>
+}> = ({ keys, onRemoveIndex }) => {
+  if (keys.length === 0) return null
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1">
+      {keys.map((slot, idx) => (
+        <span
+          key={`${slot.index}-${slot.maskedPreview}`}
+          className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] text-emerald-200"
+        >
+          <span>
+            Key #{idx + 1} {slot.maskedPreview}
+          </span>
+          <button
+            type="button"
+            onClick={() => void onRemoveIndex(slot.index)}
+            title={`Remove Key #${idx + 1}`}
+            className="rounded p-0.5 text-emerald-300/80 hover:bg-rose-500/25 hover:text-rose-200"
+          >
+            <X className="h-2.5 w-2.5" />
+          </button>
+        </span>
+      ))}
+      {keys.length > 1 && (
+        <span className="text-[9px] text-sky-300/90">Auto-rotates on 429/quota</span>
+      )}
+    </div>
+  )
+}
+
+const KeyPoolControls: React.FC<{
+  keys: ApiKeySlotPreview[]
+  draftValue: string
+  onDraftChange: (v: string) => void
+  placeholder: string
+  onAdd: (raw: string) => Promise<void>
+  onRemoveIndex: (index: number) => Promise<void>
+  onClearAll: () => Promise<void>
+  compact?: boolean
+}> = ({
+  keys,
+  draftValue,
+  onDraftChange,
+  placeholder,
+  onAdd,
+  onRemoveIndex,
+  onClearAll,
+  compact = false
+}) => (
+  <div className={compact ? 'mt-1.5 w-full space-y-1 border-t border-white/10 pt-1.5' : 'mt-1.5 w-full space-y-1'}>
+    <KeyChipList keys={keys} onRemoveIndex={onRemoveIndex} />
+    <div className="flex flex-wrap items-center gap-1.5">
+      <input
+        type="password"
+        value={draftValue}
+        onChange={(e) => onDraftChange(e.target.value)}
+        onPaste={(e) => normalizeMultiLinePaste(e, onDraftChange)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && draftValue.trim()) {
+            e.preventDefault()
+            void onAdd(draftValue)
+          }
+        }}
+        placeholder={keys.length > 0 ? `${placeholder} (adds another key)` : placeholder}
+        className="min-w-[150px] flex-1 rounded border border-white/15 bg-slate-900 px-2 py-1 text-[10.5px] text-slate-100 outline-none focus:border-sky-400/50"
+      />
+      <button
+        type="button"
+        disabled={!draftValue.trim()}
+        onClick={() => void onAdd(draftValue)}
+        className="inline-flex items-center gap-1 rounded bg-sky-500/25 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100 hover:bg-sky-500/40 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        <Plus className="h-3 w-3" />
+        {keys.length > 0 ? 'Add Key' : 'Save Key'}
+      </button>
+      {keys.length > 0 && (
+        <button
+          type="button"
+          onClick={() => void onClearAll()}
+          className="rounded bg-white/5 px-2 py-1 text-[10px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-200"
+        >
+          {keys.length > 1 ? 'Clear All' : 'Clear'}
+        </button>
+      )}
+    </div>
+  </div>
+)
+
 export const SettingsView: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
   const keyStatuses = useAppStore((s) => s.keyStatuses)
+  const customKeyStatuses = useAppStore((s) => s.customKeyStatuses)
   const stealthStatus = useAppStore((s) => s.stealthStatus)
   const companionStatus = useAppStore((s) => s.companionStatus)
   const hotkeyStatuses = useAppStore((s) => s.hotkeyStatuses)
@@ -109,6 +224,11 @@ export const SettingsView: React.FC = () => {
 
   const saveSettings = useAppStore((s) => s.saveSettings)
   const saveApiKey = useAppStore((s) => s.saveApiKey)
+  const addApiKey = useAppStore((s) => s.addApiKey)
+  const removeApiKey = useAppStore((s) => s.removeApiKey)
+  const saveCustomApiKey = useAppStore((s) => s.saveCustomApiKey)
+  const addCustomApiKey = useAppStore((s) => s.addCustomApiKey)
+  const removeCustomApiKey = useAppStore((s) => s.removeCustomApiKey)
   const refreshStealthStatus = useAppStore((s) => s.refreshStealthStatus)
   const setStealthStatus = useAppStore((s) => s.setStealthStatus)
   const setCompanionStatus = useAppStore((s) => s.setCompanionStatus)
@@ -132,6 +252,24 @@ export const SettingsView: React.FC = () => {
   const [showAdvancedStealth, setShowAdvancedStealth] = useState(false)
   const [simLine, setSimLine] = useState('')
   const [rebindingAction, setRebindingAction] = useState<HotkeyAction | null>(null)
+  const [showCustomEditor, setShowCustomEditor] = useState(false)
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null)
+  const [customDraft, setCustomDraft] = useState<CustomApiProfile>({
+    id: '',
+    name: '',
+    protocol: 'openai-chat',
+    baseUrl: '',
+    model: '',
+    supportsVision: true,
+    needsKey: true,
+    headersJson: ''
+  })
+  const [customDraftKey, setCustomDraftKey] = useState('')
+  const [showCustomHeaders, setShowCustomHeaders] = useState(false)
+  const [customTestResult, setCustomTestResult] = useState<CustomApiTestResult | null>(null)
+  const [testingCustomId, setTestingCustomId] = useState<string | null>(null)
+  const [customRowKeyInputs, setCustomRowKeyInputs] = useState<Record<string, string>>({})
+  const [customSttKeyInput, setCustomSttKeyInput] = useState('')
 
   useEffect(() => {
     void refreshStealthStatus()
@@ -192,6 +330,118 @@ export const SettingsView: React.FC = () => {
       setStealthStatus(res.stealthAfter)
     } finally {
       setTestingCapture(false)
+    }
+  }
+
+  const openNewCustomForm = (preset?: CustomApiPreset): void => {
+    const newId = `capi_${Date.now()}`
+    setEditingCustomId(null)
+    setCustomDraft({
+      id: newId,
+      name: preset && preset.name !== 'Blank Custom API' ? preset.name : '',
+      protocol: preset?.protocol ?? 'openai-chat',
+      baseUrl: preset?.baseUrl ?? '',
+      model: preset?.model ?? '',
+      supportsVision: preset?.supportsVision ?? true,
+      needsKey: preset?.needsKey ?? true,
+      headersJson: ''
+    })
+    setCustomDraftKey('')
+    setCustomTestResult(null)
+    setShowCustomHeaders(false)
+    setShowCustomEditor(true)
+  }
+
+  const openEditCustomForm = (profile: CustomApiProfile): void => {
+    setEditingCustomId(profile.id)
+    setCustomDraft({
+      ...profile,
+      headersJson: profile.headersJson ?? ''
+    })
+    setCustomDraftKey('')
+    setCustomTestResult(null)
+    setShowCustomHeaders(Boolean(profile.headersJson?.trim()))
+    setShowCustomEditor(true)
+  }
+
+  const handleSaveCustomApi = async (activate = true): Promise<void> => {
+    const cleanName = customDraft.name.trim() || 'Custom API'
+    const cleanUrl = customDraft.baseUrl.trim()
+    const cleanModel = customDraft.model.trim()
+    if (!cleanUrl) {
+      setCustomTestResult({ ok: false, error: 'Enter the API Base URL first.' })
+      return
+    }
+    if (!cleanModel) {
+      setCustomTestResult({ ok: false, error: 'Enter the Model ID (or click Test to fetch models).' })
+      return
+    }
+
+    const profile: CustomApiProfile = {
+      ...customDraft,
+      id: customDraft.id || `capi_${Date.now()}`,
+      name: cleanName,
+      baseUrl: cleanUrl,
+      model: cleanModel,
+      headersJson: (customDraft.headersJson || '').trim()
+    }
+
+    const exists = settings.llm.customApis.some((a) => a.id === profile.id)
+    const nextApis = exists
+      ? settings.llm.customApis.map((a) => (a.id === profile.id ? profile : a))
+      : [...settings.llm.customApis, profile]
+
+    if (customDraftKey.trim()) {
+      await addCustomApiKey(profile.id, customDraftKey.trim())
+    }
+
+    await saveSettings({
+      ...settings,
+      llm: {
+        ...settings.llm,
+        provider: activate ? 'custom' : settings.llm.provider,
+        customApis: nextApis,
+        activeCustomApiId: activate || !settings.llm.activeCustomApiId ? profile.id : settings.llm.activeCustomApiId
+      }
+    })
+
+    setShowCustomEditor(false)
+    setCustomDraftKey('')
+    setCustomTestResult(null)
+    setStatusNotice({
+      type: 'info',
+      text: `${profile.name} (${profile.model}) saved${activate ? ' and set active' : ''}.`
+    })
+  }
+
+  const handleDeleteCustomApi = async (id: string): Promise<void> => {
+    const nextApis = settings.llm.customApis.filter((a) => a.id !== id)
+    const nextActiveId =
+      settings.llm.activeCustomApiId === id ? (nextApis[0]?.id ?? '') : settings.llm.activeCustomApiId
+    await saveSettings({
+      ...settings,
+      llm: {
+        ...settings.llm,
+        customApis: nextApis,
+        activeCustomApiId: nextActiveId
+      }
+    })
+    if (editingCustomId === id) {
+      setShowCustomEditor(false)
+    }
+  }
+
+  const handleTestCustomApi = async (
+    profile: CustomApiProfile,
+    keyOverride?: string
+  ): Promise<void> => {
+    setTestingCustomId(profile.id || 'draft')
+    setCustomTestResult(null)
+    try {
+      const res = await window.copilotApi.testCustomApi(profile, keyOverride)
+      setCustomTestResult(res)
+    } finally {
+      setTestingCustomId(null)
     }
   }
 
@@ -407,12 +657,16 @@ export const SettingsView: React.FC = () => {
                   <label className="mb-1 block text-[10px] text-slate-400">Provider</label>
                   <select
                     value={settings.llm.provider}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextProvider = e.target.value as LLMProviderId
                       void saveSettings({
                         ...settings,
-                        llm: { ...settings.llm, provider: e.target.value as LLMProviderId }
+                        llm: { ...settings.llm, provider: nextProvider }
                       })
-                    }
+                      if (nextProvider === 'custom' && settings.llm.customApis.length === 0) {
+                        openNewCustomForm()
+                      }
+                    }}
                     className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100"
                   >
                     {LLM_PROVIDERS.map((p) => (
@@ -424,7 +678,9 @@ export const SettingsView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-[10px] text-slate-400">Model</label>
+                  <label className="mb-1 block text-[10px] text-slate-400">
+                    {settings.llm.provider === 'custom' ? 'Active Custom API' : 'Model'}
+                  </label>
                   {settings.llm.provider === 'openrouter' ? (
                     <input
                       type="text"
@@ -438,6 +694,33 @@ export const SettingsView: React.FC = () => {
                       placeholder="anthropic/claude-3.7-sonnet"
                       className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100"
                     />
+                  ) : settings.llm.provider === 'custom' ? (
+                    settings.llm.customApis.length > 0 ? (
+                      <select
+                        value={settings.llm.activeCustomApiId || settings.llm.customApis[0]?.id || ''}
+                        onChange={(e) =>
+                          void saveSettings({
+                            ...settings,
+                            llm: { ...settings.llm, activeCustomApiId: e.target.value }
+                          })
+                        }
+                        className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100"
+                      >
+                        {settings.llm.customApis.map((api) => (
+                          <option key={api.id} value={api.id}>
+                            {api.name} · {api.model}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => openNewCustomForm()}
+                        className="flex w-full items-center justify-center gap-1 rounded border border-sky-400/40 bg-sky-500/20 px-2 py-1.5 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/35"
+                      >
+                        <Plus className="h-3.5 w-3.5" /> Add Custom API
+                      </button>
+                    )
                   ) : (
                     <select
                       value={settings.llm.models[settings.llm.provider]}
@@ -562,12 +845,444 @@ export const SettingsView: React.FC = () => {
               </label>
             </section>
 
+            {/* Add Any Custom AI API (OpenAI / Anthropic Compatible) */}
+            <section className="rounded-xl border border-sky-500/25 bg-sky-500/[0.04] p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="flex items-center gap-1.5 font-semibold text-slate-100">
+                    <Plug className="h-4 w-4 text-sky-400" />
+                    Custom / Any AI API
+                  </h3>
+                  <p className="text-[10px] text-slate-400">
+                    Add DeepSeek, xAI Grok, Mistral, Together, Fireworks, Perplexity, LM Studio, or any OpenAI/Anthropic-compatible endpoint.
+                  </p>
+                </div>
+                {!showCustomEditor && (
+                  <button
+                    type="button"
+                    onClick={() => openNewCustomForm()}
+                    className="flex shrink-0 items-center gap-1 rounded-md bg-sky-500/25 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100 hover:bg-sky-500/40"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add Any API
+                  </button>
+                )}
+              </div>
+
+              {showCustomEditor && (
+                <div className="mb-3 space-y-2 rounded-lg border border-sky-400/35 bg-slate-950/85 p-2.5">
+                  <div>
+                    <div className="mb-1 text-[10px] font-semibold text-slate-300">
+                      Quick Templates (or enter any custom URL below):
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {CUSTOM_API_PRESETS.map((preset) => (
+                        <button
+                          key={preset.name}
+                          type="button"
+                          title={preset.note}
+                          onClick={() => openNewCustomForm(preset)}
+                          className="rounded border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-300 hover:border-sky-400/45 hover:bg-sky-500/15 hover:text-sky-100"
+                        >
+                          {preset.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-400">API Name</label>
+                      <input
+                        type="text"
+                        value={customDraft.name}
+                        onChange={(e) =>
+                          setCustomDraft((d) => ({ ...d, name: e.target.value }))
+                        }
+                        placeholder="e.g. DeepSeek, xAI Grok, My Proxy"
+                        className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-400">Protocol</label>
+                      <select
+                        value={customDraft.protocol}
+                        onChange={(e) =>
+                          setCustomDraft((d) => ({
+                            ...d,
+                            protocol: e.target.value as CustomApiProtocol
+                          }))
+                        }
+                        className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                      >
+                        <option value="openai-chat">OpenAI-Compatible (/chat/completions)</option>
+                        <option value="anthropic-messages">Anthropic-Compatible (/v1/messages)</option>
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="mb-0.5 block text-[10px] text-slate-400">
+                        Base URL or Full Endpoint URL
+                      </label>
+                      <input
+                        type="text"
+                        value={customDraft.baseUrl}
+                        onChange={(e) =>
+                          setCustomDraft((d) => ({ ...d, baseUrl: e.target.value }))
+                        }
+                        placeholder="https://api.deepseek.com/v1 or http://localhost:1234/v1"
+                        className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 font-mono text-[10.5px] text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-400">Model ID</label>
+                      <input
+                        type="text"
+                        value={customDraft.model}
+                        onChange={(e) =>
+                          setCustomDraft((d) => ({ ...d, model: e.target.value }))
+                        }
+                        placeholder="e.g. deepseek-chat, grok-3-mini"
+                        className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 font-mono text-[10.5px] text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-400">
+                        API Key (Encrypted, 1 or multiple){' '}
+                        {editingCustomId &&
+                          (customKeyStatuses.find((k) => k.id === editingCustomId)?.keyCount ?? 0) > 0 && (
+                            <span className="text-emerald-300">
+                              · {customKeyStatuses.find((k) => k.id === editingCustomId)?.keyCount} saved (typing adds more)
+                            </span>
+                          )}
+                      </label>
+                      <input
+                        type="password"
+                        value={customDraftKey}
+                        onChange={(e) => setCustomDraftKey(e.target.value)}
+                        onPaste={(e) => normalizeMultiLinePaste(e, setCustomDraftKey)}
+                        placeholder={
+                          editingCustomId &&
+                          customKeyStatuses.find((k) => k.id === editingCustomId)?.configured
+                            ? 'Add another key (or comma-separated)...'
+                            : customDraft.needsKey
+                              ? 'Paste key (or comma-separated keys)...'
+                              : 'Optional (keyless local API)'
+                        }
+                        className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                      />
+                      {editingCustomId && (
+                        <KeyChipList
+                          keys={customKeyStatuses.find((k) => k.id === editingCustomId)?.keys ?? []}
+                          onRemoveIndex={async (idx) => {
+                            await removeCustomApiKey(editingCustomId, idx)
+                            setStatusNotice({
+                              type: 'info',
+                              text: `Removed Key #${idx + 1} from ${customDraft.name.trim() || 'Custom API'}.`
+                            })
+                          }}
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-slate-300">
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={customDraft.needsKey}
+                        onChange={(e) =>
+                          setCustomDraft((d) => ({ ...d, needsKey: e.target.checked }))
+                        }
+                        className="accent-sky-400"
+                      />
+                      <span>Requires API Key</span>
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={customDraft.supportsVision}
+                        onChange={(e) =>
+                          setCustomDraft((d) => ({ ...d, supportsVision: e.target.checked }))
+                        }
+                        className="accent-sky-400"
+                      />
+                      <span>Supports Screenshots / Vision</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomHeaders((v) => !v)}
+                      className="text-sky-300 hover:underline"
+                    >
+                      {showCustomHeaders ? 'Hide Custom Headers' : '+ Custom Headers (JSON)'}
+                    </button>
+                  </div>
+
+                  {showCustomHeaders && (
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-400">
+                        Extra Request Headers JSON (optional, e.g. Azure api-key)
+                      </label>
+                      <input
+                        type="text"
+                        value={customDraft.headersJson ?? ''}
+                        onChange={(e) =>
+                          setCustomDraft((d) => ({ ...d, headersJson: e.target.value }))
+                        }
+                        placeholder='{"x-custom-header":"value"}'
+                        className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100"
+                      />
+                    </div>
+                  )}
+
+                  {customTestResult && (
+                    <div
+                      className={`rounded-md border px-2.5 py-1.5 text-[10.5px] ${
+                        customTestResult.ok
+                          ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200'
+                          : 'border-rose-500/35 bg-rose-500/15 text-rose-200'
+                      }`}
+                    >
+                      {customTestResult.ok ? (
+                        <div>
+                          <div className="font-semibold">
+                            Connected in {customTestResult.latencyMs}ms · Reply: &quot;
+                            {customTestResult.sampleReply}&quot;
+                          </div>
+                          {customTestResult.resolvedUrl && (
+                            <div className="truncate font-mono text-[9.5px] opacity-80">
+                              Endpoint: {customTestResult.resolvedUrl}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div>Test failed: {customTestResult.error}</div>
+                      )}
+
+                      {customTestResult.availableModels &&
+                        customTestResult.availableModels.length > 0 && (
+                          <div className="mt-1.5">
+                            <div className="mb-1 text-[9.5px] text-slate-300">
+                              Discovered models (click to use):
+                            </div>
+                            <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                              {customTestResult.availableModels.map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => setCustomDraft((d) => ({ ...d, model: m }))}
+                                  className="rounded border border-white/15 bg-slate-900/90 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-200 hover:border-sky-400"
+                                >
+                                  {m}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={testingCustomId !== null}
+                      onClick={() => void handleTestCustomApi(customDraft, customDraftKey)}
+                      className="rounded bg-white/10 px-2.5 py-1 text-[10.5px] font-medium text-slate-200 hover:bg-white/20 disabled:opacity-45"
+                    >
+                      {testingCustomId ? 'Testing...' : 'Test & Fetch Models'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomEditor(false)
+                        setCustomTestResult(null)
+                      }}
+                      className="rounded bg-white/5 px-2.5 py-1 text-[10.5px] text-slate-400 hover:text-slate-200"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveCustomApi(true)}
+                      className="rounded bg-sky-500/30 px-3 py-1 text-[10.5px] font-semibold text-sky-100 hover:bg-sky-500/45"
+                    >
+                      Save & Activate
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {settings.llm.customApis.length === 0 ? (
+                !showCustomEditor && (
+                  <div className="rounded-lg border border-dashed border-white/15 bg-slate-950/40 px-3 py-2 text-[10.5px] text-slate-400">
+                    No custom APIs saved yet. Click <strong className="text-sky-200">+ Add Any API</strong> to connect DeepSeek, xAI Grok, Mistral, Together, Fireworks, LM Studio, or any endpoint.
+                  </div>
+                )
+              ) : (
+                <div className="space-y-1.5">
+                  {settings.llm.customApis.map((api) => {
+                    const keySt = customKeyStatuses.find((k) => k.id === api.id)
+                    const isActive =
+                      settings.llm.provider === 'custom' &&
+                      (settings.llm.activeCustomApiId === api.id ||
+                        (!settings.llm.activeCustomApiId &&
+                          settings.llm.customApis[0]?.id === api.id))
+                    return (
+                      <div
+                        key={api.id}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                          isActive
+                            ? 'border-sky-400/45 bg-sky-500/15'
+                            : 'border-white/10 bg-slate-950/60'
+                        }`}
+                      >
+                        <div className="min-w-[160px] flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-slate-100">
+                            <span>{api.name}</span>
+                            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                              {api.model}
+                            </span>
+                            {isActive && (
+                              <span className="rounded bg-sky-500/25 px-1.5 py-0.5 text-[9px] text-sky-200">
+                                Active
+                              </span>
+                            )}
+                            {api.needsKey ? (
+                              keySt?.configured ? (
+                                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300">
+                                  {keySt.keyCount > 1
+                                    ? `${keySt.keyCount} keys · ${keySt.maskedPreview}`
+                                    : `Key ${keySt.maskedPreview}`}
+                                </span>
+                              ) : (
+                                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-300">
+                                  Needs Key
+                                </span>
+                              )
+                            ) : (
+                              <span className="rounded bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-400">
+                                No Key
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[9.5px] text-slate-400">
+                            {api.protocol === 'anthropic-messages' ? 'Anthropic' : 'OpenAI'} · {api.baseUrl}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!isActive && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void saveSettings({
+                                  ...settings,
+                                  llm: {
+                                    ...settings.llm,
+                                    provider: 'custom',
+                                    activeCustomApiId: api.id
+                                  }
+                                })
+                              }
+                              className="rounded bg-sky-500/20 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/35"
+                            >
+                              Use
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={testingCustomId !== null}
+                            onClick={() => void handleTestCustomApi(api)}
+                            className="rounded bg-white/10 px-2 py-1 text-[10px] text-slate-200 hover:bg-white/20 disabled:opacity-45"
+                          >
+                            {testingCustomId === api.id ? '...' : 'Test'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditCustomForm(api)}
+                            title="Edit Custom API"
+                            className="rounded bg-white/5 p-1 text-slate-300 hover:bg-white/15 hover:text-white"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCustomApi(api.id)}
+                            title="Delete Custom API"
+                            className="rounded bg-white/5 p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-200"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        {api.needsKey && (
+                          <KeyPoolControls
+                            compact
+                            keys={keySt?.keys ?? []}
+                            draftValue={customRowKeyInputs[api.id] ?? ''}
+                            onDraftChange={(val) =>
+                              setCustomRowKeyInputs((prev) => ({ ...prev, [api.id]: val }))
+                            }
+                            placeholder={`Add ${api.name} API key (comma/line batch supported)`}
+                            onAdd={async (raw) => {
+                              await addCustomApiKey(api.id, raw)
+                              setCustomRowKeyInputs((prev) => ({ ...prev, [api.id]: '' }))
+                              const total =
+                                useAppStore
+                                  .getState()
+                                  .customKeyStatuses.find((k) => k.id === api.id)?.keyCount ?? 1
+                              setStatusNotice({
+                                type: 'info',
+                                text: `${api.name} key encrypted & saved (${total} total).`
+                              })
+                            }}
+                            onRemoveIndex={async (idx) => {
+                              await removeCustomApiKey(api.id, idx)
+                              setStatusNotice({
+                                type: 'info',
+                                text: `Removed Key #${idx + 1} from ${api.name}.`
+                              })
+                            }}
+                            onClearAll={async () => {
+                              await saveCustomApiKey(api.id, '')
+                              setCustomRowKeyInputs((prev) => ({ ...prev, [api.id]: '' }))
+                              setStatusNotice({
+                                type: 'info',
+                                text: `${api.name} keys cleared.`
+                              })
+                            }}
+                          />
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {!showCustomEditor && customTestResult && (
+                <div
+                  className={`mt-2 rounded-md border px-2.5 py-1 text-[10.5px] ${
+                    customTestResult.ok
+                      ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200'
+                      : 'border-rose-500/35 bg-rose-500/15 text-rose-200'
+                  }`}
+                >
+                  {customTestResult.ok
+                    ? `Connected in ${customTestResult.latencyMs}ms · Reply: "${customTestResult.sampleReply}"`
+                    : `Test failed: ${customTestResult.error}`}
+                </div>
+              )}
+            </section>
+
             {/* Encrypted API Keys */}
             <section className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-              <h3 className="mb-2 flex items-center gap-1.5 font-semibold text-slate-100">
-                <KeyRound className="h-4 w-4 text-amber-400" />
-                Saved API Keys (Stored Locally & Encrypted)
-              </h3>
+              <div className="mb-2">
+                <h3 className="flex items-center gap-1.5 font-semibold text-slate-100">
+                  <KeyRound className="h-4 w-4 text-amber-400" />
+                  Saved API Keys (Multi-Key Rotation &amp; Encrypted)
+                </h3>
+                <p className="mt-0.5 text-[10px] text-slate-400">
+                  Add one or multiple keys per provider (paste comma or newline batches). On 429/quota or stalls, keys rotate automatically on your active model first.
+                </p>
+              </div>
               <div className="space-y-1.5">
                 {KEY_FIELDS.map((field) => {
                   const st = keyStatuses.find((k) => k.provider === field.id)
@@ -575,14 +1290,16 @@ export const SettingsView: React.FC = () => {
                   return (
                     <div
                       key={field.id}
-                      className="flex flex-wrap items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5"
+                      className="rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-2"
                     >
-                      <div className="min-w-[140px] flex-1">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
                         <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
                           <span>{field.label}</span>
                           {st?.configured ? (
                             <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300">
-                              Saved {st.maskedPreview}
+                              {st.keyCount > 1
+                                ? `${st.keyCount} keys · ${st.maskedPreview}`
+                                : `Saved ${st.maskedPreview}`}
                             </span>
                           ) : (
                             <span className="rounded bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-500">
@@ -590,32 +1307,43 @@ export const SettingsView: React.FC = () => {
                             </span>
                           )}
                         </div>
-                        <div className="text-[9.5px] text-slate-400">{field.note}</div>
+                        <span className="text-[9.5px] text-slate-400">{field.note}</span>
                       </div>
-                      <input
-                        type="password"
-                        value={draftVal}
-                        onChange={(e) =>
-                          setKeyInputs((prev) => ({ ...prev, [field.id]: e.target.value }))
+                      <KeyPoolControls
+                        keys={st?.keys ?? []}
+                        draftValue={draftVal}
+                        onDraftChange={(val) =>
+                          setKeyInputs((prev) => ({ ...prev, [field.id]: val }))
                         }
-                        placeholder={field.placeholder}
-                        className="w-36 rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-400/50 sm:w-44"
-                      />
-                      <button
-                        onClick={async () => {
-                          await saveApiKey(field.id, draftVal)
+                        placeholder={`${field.placeholder} (or comma/line batch)`}
+                        onAdd={async (raw) => {
+                          await addApiKey(field.id, raw)
+                          setKeyInputs((prev) => ({ ...prev, [field.id]: '' }))
+                          const total =
+                            useAppStore
+                              .getState()
+                              .keyStatuses.find((k) => k.provider === field.id)?.keyCount ?? 1
+                          setStatusNotice({
+                            type: 'info',
+                            text: `${field.label} key encrypted & saved (${total} total).`
+                          })
+                        }}
+                        onRemoveIndex={async (idx) => {
+                          await removeApiKey(field.id, idx)
+                          setStatusNotice({
+                            type: 'info',
+                            text: `Removed Key #${idx + 1} from ${field.label}.`
+                          })
+                        }}
+                        onClearAll={async () => {
+                          await saveApiKey(field.id, '')
                           setKeyInputs((prev) => ({ ...prev, [field.id]: '' }))
                           setStatusNotice({
                             type: 'info',
-                            text: draftVal.trim()
-                              ? `${field.label} key encrypted & saved.`
-                              : `${field.label} key cleared.`
+                            text: `${field.label} keys cleared.`
                           })
                         }}
-                        className="rounded bg-sky-500/25 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100 hover:bg-sky-500/40"
-                      >
-                        {draftVal.trim() ? 'Save' : st?.configured ? 'Clear' : 'Save'}
-                      </button>
+                      />
                     </div>
                   )
                 })}
@@ -902,42 +1630,81 @@ export const SettingsView: React.FC = () => {
                   )
                 })()}
 
-              {settings.stt.provider === 'local-whisper' && (
-                <div className="col-span-2 grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={settings.stt.localWhisperUrl}
-                    onChange={(e) =>
-                      void saveSettings({
-                        ...settings,
-                        stt: { ...settings.stt, localWhisperUrl: e.target.value }
-                      })
-                    }
-                    placeholder="http://localhost:8000/v1/audio/transcriptions"
-                    className="rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px]"
-                  />
-                  <div>
-                    <input
-                      type="text"
-                      list="local-whisper-models"
-                      value={settings.stt.localWhisperModel}
-                      onChange={(e) =>
-                        void saveSettings({
-                          ...settings,
-                          stt: { ...settings.stt, localWhisperModel: e.target.value }
+              {settings.stt.provider === 'local-whisper' && (() => {
+                const customSttKey = keyStatuses.find((k) => k.provider === 'customStt')
+                return (
+                  <div className="col-span-2 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={settings.stt.localWhisperUrl}
+                        onChange={(e) =>
+                          void saveSettings({
+                            ...settings,
+                            stt: { ...settings.stt, localWhisperUrl: e.target.value }
+                          })
+                        }
+                        placeholder="http://localhost:8000/v1/audio/transcriptions"
+                        className="rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px]"
+                      />
+                      <div>
+                        <input
+                          type="text"
+                          list="local-whisper-models"
+                          value={settings.stt.localWhisperModel}
+                          onChange={(e) =>
+                            void saveSettings({
+                              ...settings,
+                              stt: { ...settings.stt, localWhisperModel: e.target.value }
+                            })
+                          }
+                          placeholder="Systran/faster-whisper-small"
+                          className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px]"
+                        />
+                        <datalist id="local-whisper-models">
+                          {STT_MODEL_OPTIONS['local-whisper'].map((m) => (
+                            <option key={m} value={m} />
+                          ))}
+                        </datalist>
+                      </div>
+                    </div>
+                    <KeyPoolControls
+                      compact
+                      keys={customSttKey?.keys ?? []}
+                      draftValue={customSttKeyInput}
+                      onDraftChange={setCustomSttKeyInput}
+                      placeholder="Optional API Bearer Key (if custom Whisper endpoint requires auth)"
+                      onAdd={async (raw) => {
+                        await addApiKey('customStt', raw)
+                        setCustomSttKeyInput('')
+                        const total =
+                          useAppStore
+                            .getState()
+                            .keyStatuses.find((k) => k.provider === 'customStt')?.keyCount ?? 1
+                        setStatusNotice({
+                          type: 'info',
+                          text: `Custom Whisper endpoint key saved (${total} total).`
                         })
-                      }
-                      placeholder="Systran/faster-whisper-small"
-                      className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px]"
+                      }}
+                      onRemoveIndex={async (idx) => {
+                        await removeApiKey('customStt', idx)
+                        setStatusNotice({
+                          type: 'info',
+                          text: `Removed Key #${idx + 1} from Custom Whisper endpoint.`
+                        })
+                      }}
+                      onClearAll={async () => {
+                        await saveApiKey('customStt', '')
+                        setCustomSttKeyInput('')
+                        setStatusNotice({
+                          type: 'info',
+                          text: 'Custom Whisper endpoint keys cleared.'
+                        })
+                      }}
                     />
-                    <datalist id="local-whisper-models">
-                      {STT_MODEL_OPTIONS['local-whisper'].map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
                   </div>
-                </div>
-              )}
+                )
+              })()}
 
               <label className="flex items-center justify-between rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-2">
                 <div>
@@ -981,7 +1748,7 @@ export const SettingsView: React.FC = () => {
                     Multi-Speaker Labels (Diarization)
                   </div>
                   <div className="text-[9.5px] text-slate-400">
-                    Labels multiple panelists ([Interviewer 1], [Interviewer 2]) on Deepgram & OpenAI Diarize
+                    Labels multiple panelists ([Interviewer 1], [Interviewer 2]) on Deepgram streaming
                   </div>
                 </div>
                 <input
