@@ -468,7 +468,10 @@ function computeAttemptTtftTimeoutMs(options: {
     if (options.thinkingLevel === 'high' || options.thinkingLevel === 'xhigh') {
       return 16000
     }
-    return 6500
+    if (options.thinkingLevel === 'minimal') {
+      return 4000
+    }
+    return 5500
   }
   return options.hasImages ? 45000 : 35000
 }
@@ -607,7 +610,10 @@ export async function streamWithFailover(options: {
         explicitTimeoutMs: options.ttftTimeoutMs,
         hasMoreCandidates,
         hasImages,
-        thinkingLevel: options.streamParams.geminiThinkingLevel
+        thinkingLevel:
+          candidate.provider === 'gemini'
+            ? (options.streamParams.geminiThinkingLevel ?? settings.llm.geminiThinkingLevel)
+            : undefined
       })
 
       let ttftTimer: ReturnType<typeof setTimeout> | null = null

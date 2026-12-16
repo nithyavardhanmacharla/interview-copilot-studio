@@ -125,6 +125,30 @@ export function registerSttHandlers(
     return true
   }
 
+  const triggerBatchFallback = async (
+    speaker: SpeakerRole,
+    prefixNotice: string
+  ): Promise<boolean> => {
+    const batchFallback = await findHealthyBatchFallbackProvider(store)
+    stopLiveChannel()
+    if (batchFallback) {
+      logMainDiagnostic(
+        `[LiveSTT:${speaker}] ${prefixNotice}; auto-switching to batch ${batchFallback}`
+      )
+      emitLiveEvent({
+        speaker,
+        text: '',
+        isFinal: true,
+        latencyMs: 0,
+        provider: store.getSettings().stt.provider,
+        fallbackToBatchProvider: batchFallback,
+        fallbackNotice: `${prefixNotice}; auto-switched to ${batchFallback}.`
+      })
+      return true
+    }
+    return false
+  }
+
   const connectLiveAttempt = async (speaker: SpeakerRole, state: SpeakerLiveSession): Promise<void> => {
     if (generationBySpeaker.get(speaker) !== state.generation) return
     if (!requestedSpeakers.has(speaker)) return
@@ -140,22 +164,11 @@ export function registerSttHandlers(
     }
 
     if (state.index >= state.candidates.length) {
-      const batchFallback = await findHealthyBatchFallbackProvider(store)
-      stopLiveChannel()
-      if (batchFallback) {
-        logMainDiagnostic(
-          `[LiveSTT:${speaker}] all live models failed; auto-switching to batch ${batchFallback}`
-        )
-        emitLiveEvent({
-          speaker,
-          text: '',
-          isFinal: true,
-          latencyMs: 0,
-          provider: settings.stt.provider,
-          fallbackToBatchProvider: batchFallback,
-          fallbackNotice: `Live STT unavailable (${state.firstFailureReason || 'connection failed'}); auto-switched to ${batchFallback}.`
-        })
-      } else {
+      const switched = await triggerBatchFallback(
+        speaker,
+        `Live STT unavailable (${state.firstFailureReason || 'connection failed'})`
+      )
+      if (!switched) {
         logMainDiagnostic(`[LiveSTT:${speaker}] all live models failed: ${state.firstFailureReason}`)
         emitLiveEvent({
           speaker,
@@ -316,12 +329,31 @@ export function registerSttHandlers(
       firstFailureReason: '',
       failedAuthScopes: new Set()
     }
+    if (
+      settings.stt.autoFallback &&
+      state.candidates.length > 0 &&
+      state.candidates.every((c) =>
+        sttCooldowns.isCoolingDown(`live:${c.provider}:k${c.keyIndex ?? 0}:${c.model}`)
+      )
+    ) {
+      connectingSpeakers.add(speaker)
+      let switched = false
+      try {
+        switched = await triggerBatchFallback(speaker, 'Live STT in cooldown after timeout')
+      } finally {
+        connectingSpeakers.delete(speaker)
+      }
+      if (switched) {
+        return true
+      }
+    }
     liveStates.set(speaker, state)
     await connectLiveAttempt(speaker, state)
     return true
   }
 
   const sendLiveChunk = (speaker: SpeakerRole, pcmBuffer: ArrayBuffer): void => {
+    if (!requestedSpeakers.has(speaker)) return
     const bytes = new Uint8Array(pcmBuffer)
     lastAudioSentAt.set(speaker, Date.now())
 

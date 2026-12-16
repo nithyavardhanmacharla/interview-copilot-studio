@@ -557,7 +557,47 @@ export const SettingsView: React.FC = () => {
               </div>
 
               {/* Speed Profile Cards */}
-              <div className="mb-3 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              <div className="mb-3 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+                <button
+                  onClick={() => {
+                    const hasGroq = keyStatuses.find((k) => k.provider === 'groq')?.configured ?? false
+                    if (!hasGroq) {
+                      setStatusNotice({
+                        type: 'info',
+                        text: 'Add your Groq API Key below for ~0.4s Instant answers & ~0.3s voice capture.'
+                      })
+                    }
+                    void saveSettings({
+                      ...settings,
+                      audio: {
+                        ...settings.audio,
+                        vadThresholdDb: -54,
+                        silenceDurationMs: 450,
+                        minSpeechDurationMs: 150,
+                        maxChunkDurationMs: 3500,
+                        autoQuestionLlmCheck: false
+                      },
+                      stt: {
+                        ...settings.stt,
+                        provider: 'groq-whisper'
+                      },
+                      llm: {
+                        ...settings.llm,
+                        provider: 'groq',
+                        models: { ...settings.llm.models, groq: 'llama-3.3-70b-versatile' }
+                      }
+                    })
+                  }}
+                  className={`rounded-lg border px-2 py-2 text-left transition ${
+                    settings.llm.provider === 'groq' && settings.stt.provider === 'groq-whisper'
+                      ? 'border-amber-400/60 bg-amber-500/20 text-amber-100'
+                      : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  <div className="font-semibold">⚡ Instant</div>
+                  <div className="text-[9.5px] text-slate-400">Groq (~0.4s AI+STT)</div>
+                </button>
+
                 <button
                   onClick={() =>
                     void saveSettings({

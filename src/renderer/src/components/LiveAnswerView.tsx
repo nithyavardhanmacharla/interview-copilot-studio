@@ -302,6 +302,24 @@ export const LiveAnswerView: React.FC = () => {
     })
   }
 
+  const switchToFastGroqLlmAndRerun = async (): Promise<void> => {
+    await saveSettings({
+      ...settings,
+      llm: {
+        ...settings.llm,
+        provider: 'groq',
+        models: { ...settings.llm.models, groq: 'llama-3.3-70b-versatile' }
+      }
+    })
+    setStatusNotice({
+      type: 'info',
+      text: 'Switched to sub-second Groq LLM (llama-3.3-70b-versatile).'
+    })
+    if (draftQ.trim() || currentQuestion.trim()) {
+      await triggerAnswer({ questionOverride: draftQ.trim() || currentQuestion.trim() })
+    }
+  }
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Compact Question Input & Reader Controls (Hidden in Focus/Max Answer mode unless shots queued) */}
@@ -541,17 +559,31 @@ export const LiveAnswerView: React.FC = () => {
                 {(waitElapsedMs / 1000).toFixed(1)}s
               </span>
             </div>
-            {waitElapsedMs >= 2000 && !isTurboActive && (
-              <div className="flex flex-wrap items-center gap-2 pl-6 text-[11px] text-amber-300/90">
-                <span>Slow first token on {resolvedModel} — auto-switch triggers at ~6.5s.</span>
-                <button
-                  onClick={() => void switchToTurboAndRerun()}
-                  className="rounded bg-emerald-500/20 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-200 hover:bg-emerald-500/35"
-                >
-                  ⚡ Switch to Turbo & Re-run
-                </button>
-              </div>
-            )}
+            {waitElapsedMs >= 1800 &&
+              ((hasGroqKey && resolvedProvider !== 'groq' && screenshotQueue.length === 0) ||
+                !isTurboActive) && (
+                <div className="flex flex-wrap items-center gap-2 pl-6 text-[11px] text-amber-300/90">
+                  <span>
+                    Waiting on {resolvedModel} — auto-switch triggers automatically if stalled.
+                  </span>
+                  {hasGroqKey && resolvedProvider !== 'groq' && screenshotQueue.length === 0 && (
+                    <button
+                      onClick={() => void switchToFastGroqLlmAndRerun()}
+                      className="rounded bg-amber-500/20 px-2 py-0.5 text-[10.5px] font-semibold text-amber-200 hover:bg-amber-500/35"
+                    >
+                      ⚡ Groq (~0.4s) & Re-run
+                    </button>
+                  )}
+                  {!isTurboActive && (
+                    <button
+                      onClick={() => void switchToTurboAndRerun()}
+                      className="rounded bg-emerald-500/20 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-200 hover:bg-emerald-500/35"
+                    >
+                      ⚡ Gemini Turbo & Re-run
+                    </button>
+                  )}
+                </div>
+              )}
           </div>
         ) : (
           <div className="mx-auto max-w-md space-y-2 py-1 text-xs">

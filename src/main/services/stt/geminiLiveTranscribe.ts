@@ -3,9 +3,9 @@ import type { LiveTranscriptEvent, SpeakerRole } from '../../../shared/types'
 import { logMainDiagnostic } from '../diagnostics'
 
 const MAX_PENDING_CHUNKS = 64
-const CONNECT_TIMEOUT_MS = 5000
+const CONNECT_TIMEOUT_MS = 3200
 const IDLE_SLEEP_MS = 35_000
-const RESPONSE_WATCHDOG_MS = 4500
+const RESPONSE_WATCHDOG_MS = 3200
 const FRAGMENT_FLUSH_MS = 300
 
 interface GeminiLiveChannel {
