@@ -301,8 +301,8 @@ export const STT_MODEL_OPTIONS: Record<
   'openai-whisper': ['gpt-transcribe'],
   deepgram: ['nova-3', 'nova-2', 'nova-2-meeting', 'nova-2-phonecall'],
   'gemini-transcribe': [
-    'gemini-transcribe-1',
     'gemini-3.5-transcribe',
+    'gemini-3.5-flash-lite',
     'gemini-4-hydrogen',
     'gemini-4-argon',
     'gemini-4-neon',
@@ -311,14 +311,12 @@ export const STT_MODEL_OPTIONS: Record<
     'gemini-3.7-flash',
     'gemini-3.6-flash',
     'gemini-3.5-flash',
-    'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
     'gemini-3-flash-preview',
     'gemini-flash-latest',
     'gemini-flash-lite-latest'
   ],
   'gemini-live-transcribe': [
-    'gemini-transcribe-live-1',
     'gemini-3.5-transcribe-live',
     'gemini-4-live',
     'gemini-4-live-translate',
@@ -345,22 +343,22 @@ export const STT_PROVIDERS: {
 }[] = [
   {
     id: 'groq-whisper',
-    name: 'Groq Whisper (whisper-large-v3-turbo / v3)',
-    description: 'Sub-second cloud transcription (Free Tier supported)',
+    name: 'Groq Whisper (Fastest · whisper-large-v3-turbo)',
+    description: 'Sub-second cloud transcription — fastest & most reliable for calls (Free Tier supported)',
     needsKey: true,
-    keyHint: 'Uses Groq API Key (Free Tier available at console.groq.com)'
+    keyHint: 'Recommended for fast system audio (~300ms). Uses Groq API Key (console.groq.com)'
   },
   {
     id: 'gemini-transcribe',
-    name: 'Google Gemini Transcribe (Transcribe 1 / 3.5 / 4 / 3.8)',
-    description: 'Dedicated Gemini Transcribe 1 & 3.5 + Gemini 4 & 3.x audio STT',
+    name: 'Google Gemini Transcribe (3.5 Transcribe / Flash-Lite)',
+    description: 'Dedicated Gemini 3.5 Transcribe + Gemini 4 & 3.x audio STT',
     needsKey: true,
     keyHint: 'Uses Google Gemini API Key (Free Tier available)'
   },
   {
     id: 'gemini-live-transcribe',
-    name: 'Google Gemini Live (Transcribe Live 1 / 3.5 / 4 / 3.8 WSS)',
-    description: 'Real-time interim + final streaming STT & Live Translate via Gemini Live API',
+    name: 'Google Gemini Live (Real-Time Streaming WSS)',
+    description: 'Real-time interim + final streaming STT via Gemini Live API (auto-sleeps on silence)',
     needsKey: true,
     keyHint: 'Uses Google Gemini API Key (Free Tier available)'
   },
@@ -399,10 +397,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
     micDeviceId: 'default',
     captureSystemAudio: true,
     captureMicrophone: true,
-    vadThresholdDb: -45,
-    silenceDurationMs: 950,
-    minSpeechDurationMs: 350,
-    maxChunkDurationMs: 8000,
+    vadThresholdDb: -50,
+    silenceDurationMs: 550,
+    minSpeechDurationMs: 200,
+    maxChunkDurationMs: 4500,
     autoTriggerAnswer: true,
     autoQuestionLlmCheck: false
   },

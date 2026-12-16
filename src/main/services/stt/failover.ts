@@ -41,7 +41,6 @@ export interface BatchSttFailoverResult {
 
 const BATCH_MODEL_FALLBACKS: Record<Exclude<BatchSttProviderId, 'local-whisper'>, string[]> = {
   'gemini-transcribe': [
-    'gemini-transcribe-1',
     'gemini-3.5-transcribe',
     'gemini-3.5-flash-lite',
     'gemini-3.6-flash',
@@ -54,11 +53,8 @@ const BATCH_MODEL_FALLBACKS: Record<Exclude<BatchSttProviderId, 'local-whisper'>
 
 const LIVE_MODEL_FALLBACKS: Record<LiveSttProviderId, string[]> = {
   'gemini-live-transcribe': [
-    'gemini-transcribe-live-1',
     'gemini-3.5-transcribe-live',
-    'gemini-4-live',
-    'gemini-3.8-live',
-    'gemini-3.1-flash-live-preview'
+    'gemini-4-live'
   ],
   deepgram: ['nova-3', 'nova-2', 'nova-2-meeting']
 }
@@ -222,13 +218,17 @@ async function buildBatchCandidates(
     list.push({ provider, model, apiKey, keyIndex })
   }
 
-  const pushAllKeys = (provider: BatchSttProviderId, model: string): void => {
+  const pushAllKeys = (
+    provider: BatchSttProviderId,
+    model: string,
+    orderIndices?: number[]
+  ): void => {
     const keys = getBatchKeyPool(store, provider)
     if (provider === 'local-whisper' && keys.length === 0) {
       pushUnique(provider, model, undefined, 0)
       return
     }
-    const indices = rotatedSttKeyIndices(`batch:${provider}`, keys.length)
+    const indices = orderIndices ?? rotatedSttKeyIndices(`batch:${provider}`, keys.length)
     for (const idx of indices) {
       pushUnique(provider, model, keys[idx], idx)
     }
@@ -236,7 +236,7 @@ async function buildBatchCandidates(
 
   if (isBatchProvider(requestedProvider)) {
     if (primaryProvider === 'local-whisper' || primaryKeys.length > 0) {
-      pushAllKeys(primaryProvider, primaryModel)
+      pushAllKeys(primaryProvider, primaryModel, primaryKeyIndices)
     }
   }
 
@@ -254,7 +254,7 @@ async function buildBatchCandidates(
 
   if (isBatchProvider(requestedProvider) && primaryProvider !== 'local-whisper' && primaryKeys.length > 0) {
     for (const m of BATCH_MODEL_FALLBACKS[primaryProvider].slice(0, 4)) {
-      pushAllKeys(primaryProvider, m)
+      pushAllKeys(primaryProvider, m, primaryKeyIndices)
     }
   }
 
@@ -394,10 +394,14 @@ export function buildLiveSttCandidates(store: LocalDataStore): LiveSttCandidate[
   const seen = new Set<string>()
   const list: LiveSttCandidate[] = []
 
-  const pushAllLiveKeys = (provider: LiveSttProviderId, model: string): void => {
+  const pushAllLiveKeys = (
+    provider: LiveSttProviderId,
+    model: string,
+    orderIndices?: number[]
+  ): void => {
     if (!model) return
     const keys = getLiveKeyPool(store, provider)
-    const indices = rotatedSttKeyIndices(`live:${provider}`, keys.length)
+    const indices = orderIndices ?? rotatedSttKeyIndices(`live:${provider}`, keys.length)
     for (const idx of indices) {
       const id = `live:${provider}:k${idx}:${model}`
       if (seen.has(id)) continue
@@ -406,7 +410,9 @@ export function buildLiveSttCandidates(store: LocalDataStore): LiveSttCandidate[
     }
   }
 
-  pushAllLiveKeys(primaryProvider, primaryModel)
+  const primaryLiveKeys = getLiveKeyPool(store, primaryProvider)
+  const primaryLiveIndices = rotatedSttKeyIndices(`live:${primaryProvider}`, primaryLiveKeys.length)
+  pushAllLiveKeys(primaryProvider, primaryModel, primaryLiveIndices)
 
   if (!settings.stt.autoFallback) {
     return list.length > 0
@@ -415,7 +421,7 @@ export function buildLiveSttCandidates(store: LocalDataStore): LiveSttCandidate[
   }
 
   for (const m of LIVE_MODEL_FALLBACKS[primaryProvider]) {
-    pushAllLiveKeys(primaryProvider, m)
+    pushAllLiveKeys(primaryProvider, m, primaryLiveIndices)
   }
 
   const altProvider: LiveSttProviderId =

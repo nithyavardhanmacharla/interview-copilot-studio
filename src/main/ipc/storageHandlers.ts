@@ -125,9 +125,23 @@ function mergeSettings(partial?: Partial<AppSettings>): AppSettings {
   }
   mergedModels.openai = migrateOpenAiLlmModel(mergedModels.openai) || DEFAULT_SETTINGS.llm.models.openai
 
+  const audioInput = { ...(partial?.audio ?? {}) }
+  if (audioInput.maxChunkDurationMs === 8000) {
+    audioInput.maxChunkDurationMs = DEFAULT_SETTINGS.audio.maxChunkDurationMs
+  }
+  if (audioInput.silenceDurationMs === 950) {
+    audioInput.silenceDurationMs = DEFAULT_SETTINGS.audio.silenceDurationMs
+  }
+
   const sttInput = { ...(partial?.stt ?? {}) }
   if (sttInput.openaiModel && DEPRECATED_OPENAI_STT_MODELS.has(sttInput.openaiModel.trim())) {
     sttInput.openaiModel = DEFAULT_SETTINGS.stt.openaiModel
+  }
+  if (sttInput.geminiTranscribeModel?.trim() === 'gemini-transcribe-1') {
+    sttInput.geminiTranscribeModel = DEFAULT_SETTINGS.stt.geminiTranscribeModel
+  }
+  if (sttInput.geminiLiveModel?.trim() === 'gemini-transcribe-live-1') {
+    sttInput.geminiLiveModel = DEFAULT_SETTINGS.stt.geminiLiveModel
   }
 
   const rawCustomApis = Array.isArray(partial?.llm?.customApis) ? partial.llm.customApis : []
@@ -156,7 +170,7 @@ function mergeSettings(partial?: Partial<AppSettings>): AppSettings {
   }
 
   return {
-    audio: { ...DEFAULT_SETTINGS.audio, ...(partial?.audio ?? {}) },
+    audio: { ...DEFAULT_SETTINGS.audio, ...audioInput },
     stt: { ...DEFAULT_SETTINGS.stt, ...sttInput },
     llm: {
       ...DEFAULT_SETTINGS.llm,

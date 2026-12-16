@@ -1484,10 +1484,45 @@ export const SettingsView: React.FC = () => {
         {/* TAB 2: AUDIO & SPEECH */}
         {subTab === 'audio' && (
           <section className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-            <h3 className="flex items-center gap-1.5 font-semibold text-slate-100">
-              <Volume2 className="h-4 w-4 text-sky-400" />
-              Audio Input, Capture Mode & Speech-to-Text
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 font-semibold text-slate-100">
+                <Volume2 className="h-4 w-4 text-sky-400" />
+                Audio Input, Capture Mode & Speech-to-Text
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  const hasGroq = keyStatuses.find((k) => k.provider === 'groq')?.configured ?? false
+                  const nextProvider: STTProviderId = hasGroq ? 'groq-whisper' : settings.stt.provider
+                  void saveSettings({
+                    ...settings,
+                    stt: {
+                      ...settings.stt,
+                      provider: nextProvider,
+                      geminiLiveModel: 'gemini-3.5-transcribe-live',
+                      geminiTranscribeModel: 'gemini-3.5-transcribe'
+                    },
+                    audio: {
+                      ...settings.audio,
+                      vadThresholdDb: -54,
+                      silenceDurationMs: 450,
+                      minSpeechDurationMs: 150,
+                      maxChunkDurationMs: 4500,
+                      autoQuestionLlmCheck: false
+                    }
+                  })
+                  setStatusNotice({
+                    type: 'info',
+                    text: hasGroq
+                      ? 'Fast System Voice preset applied (Groq Whisper · 450ms pause · -54 dB).'
+                      : 'Fast System Voice preset applied (450ms pause · -54 dB · 0ms Q-check).'
+                  })
+                }}
+                className="rounded-md bg-emerald-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-200 ring-1 ring-emerald-400/35 hover:bg-emerald-500/35"
+              >
+                ⚡ Apply Fast Voice Preset
+              </button>
+            </div>
 
             {/* Live Level Readouts */}
             <div className="grid grid-cols-2 gap-2 rounded-lg border border-white/10 bg-slate-950/70 p-2.5">
@@ -1788,12 +1823,12 @@ export const SettingsView: React.FC = () => {
 
               <div>
                 <label className="mb-1 flex justify-between text-[10px] text-slate-400">
-                  <span>Voice Sensitivity (Quiet vs Loud)</span>
+                  <span>Mic Sensitivity (System auto &le; -56 dB)</span>
                   <span className="font-mono">{settings.audio.vadThresholdDb} dB</span>
                 </label>
                 <input
                   type="range"
-                  min={-60}
+                  min={-65}
                   max={-15}
                   step={1}
                   value={settings.audio.vadThresholdDb}
@@ -1814,7 +1849,7 @@ export const SettingsView: React.FC = () => {
                 </label>
                 <input
                   type="range"
-                  min={500}
+                  min={300}
                   max={3000}
                   step={50}
                   value={settings.audio.silenceDurationMs}
@@ -1828,21 +1863,42 @@ export const SettingsView: React.FC = () => {
                 />
               </div>
 
-              <div className="col-span-2">
+              <div>
                 <label className="mb-1 flex justify-between text-[10px] text-slate-400">
-                  <span>Ignore Short Blips / Key Clicks Shorter Than</span>
-                  <span className="font-mono">{settings.audio.minSpeechDurationMs ?? 350} ms</span>
+                  <span>Ignore Short Blips (&lt; ms)</span>
+                  <span className="font-mono">{settings.audio.minSpeechDurationMs ?? 200} ms</span>
                 </label>
                 <input
                   type="range"
-                  min={150}
+                  min={100}
                   max={1000}
                   step={50}
-                  value={settings.audio.minSpeechDurationMs ?? 350}
+                  value={settings.audio.minSpeechDurationMs ?? 200}
                   onChange={(e) =>
                     void saveSettings({
                       ...settings,
                       audio: { ...settings.audio, minSpeechDurationMs: Number(e.target.value) }
+                    })
+                  }
+                  className="w-full accent-sky-400"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 flex justify-between text-[10px] text-slate-400">
+                  <span>Max Continuous Chunk (Batch STT)</span>
+                  <span className="font-mono">{((settings.audio.maxChunkDurationMs || 4500) / 1000).toFixed(1)}s</span>
+                </label>
+                <input
+                  type="range"
+                  min={2500}
+                  max={10000}
+                  step={500}
+                  value={settings.audio.maxChunkDurationMs || 4500}
+                  onChange={(e) =>
+                    void saveSettings({
+                      ...settings,
+                      audio: { ...settings.audio, maxChunkDurationMs: Number(e.target.value) }
                     })
                   }
                   className="w-full accent-sky-400"

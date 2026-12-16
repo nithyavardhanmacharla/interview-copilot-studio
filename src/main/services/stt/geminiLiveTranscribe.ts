@@ -2,8 +2,11 @@ import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@go
 import type { LiveTranscriptEvent, SpeakerRole } from '../../../shared/types'
 import { logMainDiagnostic } from '../diagnostics'
 
-const MAX_PENDING_CHUNKS = 24
-const CONNECT_TIMEOUT_MS = 10000
+const MAX_PENDING_CHUNKS = 64
+const CONNECT_TIMEOUT_MS = 5000
+const IDLE_SLEEP_MS = 35_000
+const RESPONSE_WATCHDOG_MS = 4500
+const FRAGMENT_FLUSH_MS = 300
 
 interface GeminiLiveChannel {
   session: Session | null
@@ -12,6 +15,7 @@ interface GeminiLiveChannel {
   isTranscribeModel: boolean
   lastSendAt: number
   closing: boolean
+  sentAudioThisSession: boolean
   receivedMessage: boolean
   goAwayReceived: boolean
   pendingChunks: Uint8Array[]
@@ -20,6 +24,12 @@ interface GeminiLiveChannel {
   finalizedThisTurn: boolean
   fragmentBuffer: string
   fragmentTimer: NodeJS.Timeout | null
+  idleTimer: NodeJS.Timeout | null
+  responseWatchdogTimer: NodeJS.Timeout | null
+  endTurnFlushTimer: NodeJS.Timeout | null
+  onIdleSleep?: () => void
+  onWatchdogTimeout?: (reason: string) => void
+  onFlushTurn?: () => void
 }
 
 function toBcp47Hint(lang?: string): string[] {
@@ -32,6 +42,67 @@ function toBcp47Hint(lang?: string): string[] {
 
 export class GeminiLiveTranscribeManager {
   private channels = new Map<SpeakerRole, GeminiLiveChannel>()
+
+  private clearChannelTimers(ch: GeminiLiveChannel): void {
+    if (ch.fragmentTimer) {
+      clearTimeout(ch.fragmentTimer)
+      ch.fragmentTimer = null
+    }
+    if (ch.idleTimer) {
+      clearTimeout(ch.idleTimer)
+      ch.idleTimer = null
+    }
+    if (ch.responseWatchdogTimer) {
+      clearTimeout(ch.responseWatchdogTimer)
+      ch.responseWatchdogTimer = null
+    }
+    if (ch.endTurnFlushTimer) {
+      clearTimeout(ch.endTurnFlushTimer)
+      ch.endTurnFlushTimer = null
+    }
+  }
+
+  private clearResponseWatchdog(ch: GeminiLiveChannel): void {
+    if (ch.responseWatchdogTimer) {
+      clearTimeout(ch.responseWatchdogTimer)
+      ch.responseWatchdogTimer = null
+    }
+  }
+
+  private armResponseWatchdog(ch: GeminiLiveChannel): void {
+    if (ch.closing || ch.responseWatchdogTimer) return
+    ch.responseWatchdogTimer = setTimeout(() => {
+      ch.responseWatchdogTimer = null
+      if (!ch.closing) {
+        ch.onWatchdogTimeout?.(`Gemini Live (${ch.modelId}) stalled waiting for transcript (>4.5s)`)
+      }
+    }, RESPONSE_WATCHDOG_MS)
+  }
+
+  private resetIdleTimer(ch: GeminiLiveChannel): void {
+    if (ch.idleTimer) {
+      clearTimeout(ch.idleTimer)
+      ch.idleTimer = null
+    }
+    if (ch.closing) return
+    ch.idleTimer = setTimeout(() => {
+      if (ch.closing) return
+      ch.closing = true
+      this.clearChannelTimers(ch)
+      if (this.channels.get(ch.speaker) === ch) {
+        this.channels.delete(ch.speaker)
+      }
+      try {
+        if (ch.session) {
+          ch.session.sendRealtimeInput({ audioStreamEnd: true })
+          ch.session.close()
+        }
+      } catch {
+        // ignore
+      }
+      ch.onIdleSleep?.()
+    }, IDLE_SLEEP_MS)
+  }
 
   hasActiveChannel(speaker: SpeakerRole): boolean {
     const ch = this.channels.get(speaker)
@@ -46,6 +117,7 @@ export class GeminiLiveTranscribeManager {
     onEvent: (event: LiveTranscriptEvent) => void
     onFailure?: (reason: string, hadTranscript: boolean) => void
     onReconnectNeeded?: (code: number) => void
+    onIdleSleep?: () => void
     onSuccess?: () => void
   }): Promise<boolean> {
     this.stopChannel(options.speaker)
@@ -112,6 +184,7 @@ export class GeminiLiveTranscribeManager {
       isTranscribeModel,
       lastSendAt: Date.now(),
       closing: false,
+      sentAudioThisSession: false,
       receivedMessage: false,
       goAwayReceived: false,
       pendingChunks: [],
@@ -119,7 +192,11 @@ export class GeminiLiveTranscribeManager {
       lastInterimText: '',
       finalizedThisTurn: false,
       fragmentBuffer: '',
-      fragmentTimer: null
+      fragmentTimer: null,
+      idleTimer: null,
+      responseWatchdogTimer: null,
+      endTurnFlushTimer: null,
+      onIdleSleep: options.onIdleSleep
     }
     this.channels.set(options.speaker, channelState)
 
@@ -141,6 +218,10 @@ export class GeminiLiveTranscribeManager {
         clearTimeout(channelState.fragmentTimer)
         channelState.fragmentTimer = null
       }
+      if (channelState.endTurnFlushTimer) {
+        clearTimeout(channelState.endTurnFlushTimer)
+        channelState.endTurnFlushTimer = null
+      }
       if (channelState.fragmentBuffer.trim()) {
         const text = channelState.fragmentBuffer.trim()
         channelState.fragmentBuffer = ''
@@ -158,12 +239,21 @@ export class GeminiLiveTranscribeManager {
     const failOnce = (reason: string): void => {
       if (settled || channelState.closing) return
       settled = true
+      this.clearChannelTimers(channelState)
       flushFragmentsOrInterim()
       if (this.channels.get(options.speaker) === channelState) {
         this.channels.delete(options.speaker)
       }
+      try {
+        channelState.session?.close()
+      } catch {
+        // ignore
+      }
       reportFailure(reason, channelState.receivedMessage)
     }
+
+    channelState.onWatchdogTimeout = (reason) => failOnce(reason)
+    channelState.onFlushTurn = () => flushFragmentsOrInterim()
 
     try {
       const connectPromise = ai.live.connect({
@@ -172,6 +262,7 @@ export class GeminiLiveTranscribeManager {
         callbacks: {
           onopen: () => {
             channelState.lastSendAt = Date.now()
+            this.resetIdleTimer(channelState)
           },
           onmessage: (message: LiveServerMessage) => {
             if (message.goAway) {
@@ -190,6 +281,8 @@ export class GeminiLiveTranscribeManager {
                 channelState.receivedMessage = true
                 channelState.lastInterimText = interim
                 channelState.finalizedThisTurn = false
+                this.clearResponseWatchdog(channelState)
+                this.resetIdleTimer(channelState)
                 options.onSuccess?.()
                 options.onEvent({
                   speaker: options.speaker,
@@ -206,11 +299,17 @@ export class GeminiLiveTranscribeManager {
               const text = content.inputTranscription.text.trim()
               if (text) {
                 channelState.receivedMessage = true
+                this.clearResponseWatchdog(channelState)
+                this.resetIdleTimer(channelState)
                 options.onSuccess?.()
 
                 if (channelState.isTranscribeModel) {
                   channelState.finalizedThisTurn = true
                   channelState.lastInterimText = ''
+                  if (channelState.endTurnFlushTimer) {
+                    clearTimeout(channelState.endTurnFlushTimer)
+                    channelState.endTurnFlushTimer = null
+                  }
                   emitFinalText(text)
                 } else {
                   // Conversational Live Agent models may stream inputTranscription in partial chunks
@@ -222,12 +321,13 @@ export class GeminiLiveTranscribeManager {
                   if (channelState.fragmentTimer) clearTimeout(channelState.fragmentTimer)
                   channelState.fragmentTimer = setTimeout(() => {
                     flushFragmentsOrInterim()
-                  }, 1100)
+                  }, FRAGMENT_FLUSH_MS)
                 }
               }
             }
 
             if (content.turnComplete || content.generationComplete) {
+              this.clearResponseWatchdog(channelState)
               flushFragmentsOrInterim()
             }
           },
@@ -235,6 +335,7 @@ export class GeminiLiveTranscribeManager {
             failOnce(`Gemini Live (${modelId}): ${err.message || 'Connection failed'}`)
           },
           onclose: (ev) => {
+            this.clearChannelTimers(channelState)
             const active = this.channels.get(options.speaker)
             if (active === channelState) {
               this.channels.delete(options.speaker)
@@ -245,10 +346,25 @@ export class GeminiLiveTranscribeManager {
             const code = (ev as { code?: number })?.code ?? 1006
             const reason = (ev as { reason?: string })?.reason?.trim()
 
+            // Silent session before any speech was sent: treat server idle close as sleep without poisoning cooldown
+            if (
+              !channelState.sentAudioThisSession &&
+              !channelState.receivedMessage &&
+              (code === 1000 || code === 1001 || code === 1008 || /inactivity|aborted/i.test(reason ?? '')) &&
+              options.onIdleSleep
+            ) {
+              settled = true
+              logMainDiagnostic(
+                `[GeminiLive:${options.speaker}] idle session sleeping (${modelId}, code=${code})`
+              )
+              options.onIdleSleep()
+              return
+            }
+
             // Working session closed normally / idle timeout / GoAway: reconnect same model seamlessly
             if (
               channelState.receivedMessage &&
-              (code === 1000 || code === 1001 || channelState.goAwayReceived) &&
+              (code === 1000 || code === 1001 || code === 1008 || channelState.goAwayReceived) &&
               options.onReconnectNeeded
             ) {
               settled = true
@@ -287,11 +403,13 @@ export class GeminiLiveTranscribeManager {
       }
 
       channelState.session = session
+      this.resetIdleTimer(channelState)
 
       // Flush any audio buffered while handshake was completing
       if (channelState.pendingChunks.length > 0) {
         const queued = channelState.pendingChunks
         channelState.pendingChunks = []
+        channelState.sentAudioThisSession = true
         for (const chunk of queued) {
           session.sendRealtimeInput({
             audio: {
@@ -300,11 +418,14 @@ export class GeminiLiveTranscribeManager {
             }
           })
         }
+        this.armResponseWatchdog(channelState)
       }
 
       if (channelState.pendingEndTurn) {
         channelState.pendingEndTurn = false
+        channelState.sentAudioThisSession = true
         session.sendRealtimeInput({ audioStreamEnd: true })
+        this.armResponseWatchdog(channelState)
       }
 
       return true
@@ -320,6 +441,7 @@ export class GeminiLiveTranscribeManager {
     const ch = this.channels.get(speaker)
     if (!ch || ch.closing) return
     ch.lastSendAt = Date.now()
+    this.resetIdleTimer(ch)
 
     if (!ch.session) {
       ch.pendingChunks.push(Uint8Array.from(pcmInt16Bytes))
@@ -331,12 +453,14 @@ export class GeminiLiveTranscribeManager {
 
     const base64Audio = Buffer.from(pcmInt16Bytes).toString('base64')
     try {
+      ch.sentAudioThisSession = true
       ch.session.sendRealtimeInput({
         audio: {
           data: base64Audio,
           mimeType: 'audio/pcm;rate=16000'
         }
       })
+      this.armResponseWatchdog(ch)
     } catch {
       // Ignore send on closing socket
     }
@@ -350,7 +474,17 @@ export class GeminiLiveTranscribeManager {
       return
     }
     try {
+      ch.sentAudioThisSession = true
       ch.session.sendRealtimeInput({ audioStreamEnd: true })
+      this.armResponseWatchdog(ch)
+      // Fallback flush if server sends interim hypothesis without quick final event after endTurn
+      if (ch.endTurnFlushTimer) clearTimeout(ch.endTurnFlushTimer)
+      ch.endTurnFlushTimer = setTimeout(() => {
+        ch.endTurnFlushTimer = null
+        if (!ch.closing) {
+          ch.onFlushTurn?.()
+        }
+      }, 450)
     } catch {
       // Ignore send on closing socket
     }
@@ -360,10 +494,7 @@ export class GeminiLiveTranscribeManager {
     const ch = this.channels.get(speaker)
     if (!ch) return
     ch.closing = true
-    if (ch.fragmentTimer) {
-      clearTimeout(ch.fragmentTimer)
-      ch.fragmentTimer = null
-    }
+    this.clearChannelTimers(ch)
     ch.pendingChunks = []
     try {
       if (ch.session) {

@@ -43,6 +43,7 @@ export function registerSttHandlers(
   const generationBySpeaker = new Map<SpeakerRole, number>()
   const requestedSpeakers = new Set<SpeakerRole>()
   const idleClosedSpeakers = new Set<SpeakerRole>()
+  const connectingSpeakers = new Set<SpeakerRole>()
   const lastAudioSentAt = new Map<SpeakerRole, number>()
 
   const emitLiveEvent = (event: LiveTranscriptEvent): void => {
@@ -105,6 +106,7 @@ export function registerSttHandlers(
     if (speaker) {
       requestedSpeakers.delete(speaker)
       idleClosedSpeakers.delete(speaker)
+      connectingSpeakers.delete(speaker)
       generationBySpeaker.set(speaker, (generationBySpeaker.get(speaker) ?? 0) + 1)
       liveStates.delete(speaker)
       deepgram.stopChannel(speaker)
@@ -113,6 +115,7 @@ export function registerSttHandlers(
       for (const s of ['interviewer', 'user'] as SpeakerRole[]) {
         requestedSpeakers.delete(s)
         idleClosedSpeakers.delete(s)
+        connectingSpeakers.delete(s)
         generationBySpeaker.set(s, (generationBySpeaker.get(s) ?? 0) + 1)
         liveStates.delete(s)
       }
@@ -251,18 +254,30 @@ export function registerSttHandlers(
       }
     }
 
+    const handleIdleSleep = (): void => {
+      if (generationBySpeaker.get(speaker) !== state.generation) return
+      if (!requestedSpeakers.has(speaker)) return
+      idleClosedSpeakers.add(speaker)
+    }
+
     if (candidate.provider === 'gemini-live-transcribe') {
       deepgram.stopChannel(speaker)
-      await geminiLive.startChannel({
-        speaker,
-        apiKey: candidate.apiKey ?? store.getApiKey('gemini'),
-        model: candidate.model,
-        language: settings.stt.language,
-        onSuccess: () => sttCooldowns.markSuccess(cacheKey),
-        onEvent: (ev) => emitLiveEvent(maybeEmitSwitchNotice(ev)),
-        onReconnectNeeded: handleReconnectNeeded,
-        onFailure: (reason) => handleAttemptFailure(reason)
-      })
+      connectingSpeakers.add(speaker)
+      try {
+        await geminiLive.startChannel({
+          speaker,
+          apiKey: candidate.apiKey ?? store.getApiKey('gemini'),
+          model: candidate.model,
+          language: settings.stt.language,
+          onSuccess: () => sttCooldowns.markSuccess(cacheKey),
+          onEvent: (ev) => emitLiveEvent(maybeEmitSwitchNotice(ev)),
+          onReconnectNeeded: handleReconnectNeeded,
+          onIdleSleep: handleIdleSleep,
+          onFailure: (reason) => handleAttemptFailure(reason)
+        })
+      } finally {
+        connectingSpeakers.delete(speaker)
+      }
       return
     }
 
@@ -323,7 +338,7 @@ export function registerSttHandlers(
         ? geminiLive.hasActiveChannel(speaker)
         : deepgram.hasActiveChannel(speaker)
 
-    if (!channelAlive) {
+    if (!channelAlive && !connectingSpeakers.has(speaker)) {
       if (idleClosedSpeakers.has(speaker) && liveState) {
         idleClosedSpeakers.delete(speaker)
         void connectLiveAttempt(speaker, liveState)

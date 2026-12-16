@@ -44,6 +44,10 @@ export const LiveAnswerView: React.FC = () => {
   const documents = useAppStore((s) => s.documents)
   const mode = useAppStore((s) => s.mode)
   const focusMode = useAppStore((s) => s.focusMode)
+  const isListening = useAppStore((s) => s.isListening)
+  const audioLevels = useAppStore((s) => s.audioLevels)
+  const interviewerInterim = useAppStore((s) => s.interviewerInterim)
+  const runtimeSttProvider = useAppStore((s) => s.runtimeSttProvider)
   const currentQuestion = useAppStore((s) => s.currentQuestion)
   const currentAnswer = useAppStore((s) => s.currentAnswer)
   const isStreaming = useAppStore((s) => s.isStreaming)
@@ -266,6 +270,27 @@ export const LiveAnswerView: React.FC = () => {
     }
   }
 
+  const hasGroqKey = keyStatuses.find((k) => k.provider === 'groq')?.configured ?? false
+  const activeSttName =
+    telemetry.activeSttProvider ?? runtimeSttProvider ?? settings.stt.provider
+
+  const switchToFastGroqStt = async (): Promise<void> => {
+    await saveSettings({
+      ...settings,
+      stt: { ...settings.stt, provider: 'groq-whisper' },
+      audio: {
+        ...settings.audio,
+        silenceDurationMs: Math.min(settings.audio.silenceDurationMs, 500),
+        maxChunkDurationMs: Math.min(settings.audio.maxChunkDurationMs || 4500, 4500),
+        autoQuestionLlmCheck: false
+      }
+    })
+    setStatusNotice({
+      type: 'info',
+      text: 'Switched to sub-second Groq Whisper STT.'
+    })
+  }
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Compact Question Input & Reader Controls (Hidden in Focus/Max Answer mode unless shots queued) */}
@@ -433,15 +458,56 @@ export const LiveAnswerView: React.FC = () => {
           }`}
         >
           <span className={statusNotice.type === 'info' ? 'truncate' : ''}>{statusNotice.text}</span>
-          <button
-            onClick={() => setStatusNotice(null)}
-            className="shrink-0 rounded p-0.5 hover:bg-white/10"
-            title="Dismiss"
-          >
-            <X className="h-3 w-3" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {statusNotice.type === 'error' &&
+              hasGroqKey &&
+              activeSttName !== 'groq-whisper' &&
+              /stt|live|transcrib/i.test(statusNotice.text) && (
+                <button
+                  onClick={() => void switchToFastGroqStt()}
+                  className="rounded bg-emerald-500/25 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-200 hover:bg-emerald-500/40"
+                >
+                  ⚡ Use Groq STT
+                </button>
+              )}
+            <button
+              onClick={() => setStatusNotice(null)}
+              className="shrink-0 rounded p-0.5 hover:bg-white/10"
+              title="Dismiss"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
         </div>
       )}
+
+      {/* Live System Voice Ticker while listening */}
+      {isListening &&
+        settings.audio.captureSystemAudio &&
+        (interviewerInterim || audioLevels.interviewerSpeaking) && (
+          <div className="mx-2.5 mt-1 flex items-center justify-between gap-2 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[10.5px] text-sky-100">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
+              <span className="truncate">
+                {interviewerInterim
+                  ? interviewerInterim
+                  : `Capturing system voice (${audioLevels.interviewerDb} dB)...`}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 text-[9.5px] text-sky-300/80">
+              <span className="font-mono">{activeSttName}</span>
+              {hasGroqKey && activeSttName !== 'groq-whisper' && (
+                <button
+                  onClick={() => void switchToFastGroqStt()}
+                  title="Switch to sub-second Groq Whisper STT"
+                  className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-semibold text-emerald-200 hover:bg-emerald-500/35"
+                >
+                  ⚡ Fast Groq STT
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
       {/* Streaming Answer Teleprompter Body */}
       <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-2">

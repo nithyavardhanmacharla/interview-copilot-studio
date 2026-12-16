@@ -17,12 +17,26 @@ class VadPcmProcessor extends AudioWorkletProcessor {
     if (!input || input.length === 0 || !input[0]) return true;
     const chCount = input.length;
     const frameLen = input[0].length;
+    const activeChannels = [];
+    for (let c = 0; c < chCount; c++) {
+      const ch = input[c];
+      if (!ch) continue;
+      let peak = 0;
+      for (let i = 0; i < frameLen; i++) {
+        const v = Math.abs(ch[i] || 0);
+        if (v > peak) peak = v;
+      }
+      if (peak > 1e-6) activeChannels.push(ch);
+    }
+    const mixCount = Math.max(1, activeChannels.length);
     for (let i = 0; i < frameLen; i++) {
       let s = 0;
-      for (let c = 0; c < chCount; c++) {
-        s += input[c][i] || 0;
+      if (activeChannels.length > 0) {
+        for (let c = 0; c < activeChannels.length; c++) {
+          s += activeChannels[c][i] || 0;
+        }
+        s /= mixCount;
       }
-      s /= chCount;
       this.sumSq += s * s;
       this.samples += 1;
       this.pcmBuffer.push(s);
@@ -103,13 +117,36 @@ function mergeFloatChunks(chunks: Float32Array[], totalLen?: number): Float32Arr
   return merged
 }
 
+/**
+ * Digital Windows WASAPI loopback captures post-mixer audio, which is often soft (-55 to -40 dB)
+ * at comfortable speaker levels. Smoothly normalize quiet loopback speech without boosting noise floor.
+ */
+function normalizeLoopbackSamples(samples: Float32Array): Float32Array {
+  let maxAbs = 0
+  for (let i = 0; i < samples.length; i++) {
+    const a = Math.abs(samples[i])
+    if (a > maxAbs) maxAbs = a
+  }
+  if (maxAbs < 0.001 || maxAbs >= 0.35) {
+    return samples
+  }
+  const gain = Math.min(10, 0.45 / maxAbs)
+  const out = new Float32Array(samples.length)
+  for (let i = 0; i < samples.length; i++) {
+    out[i] = Math.max(-0.95, Math.min(0.95, samples[i] * gain))
+  }
+  return out
+}
+
 function encodeWavFromFloatChunks(
   chunks: Float32Array[],
-  inputSampleRate: number
+  inputSampleRate: number,
+  normalizeLoopback = false
 ): ArrayBuffer {
   const merged = mergeFloatChunks(chunks)
+  const prepared = normalizeLoopback ? normalizeLoopbackSamples(merged) : merged
 
-  const pcm16 = downsampleTo16kInt16(merged, inputSampleRate)
+  const pcm16 = downsampleTo16kInt16(prepared, inputSampleRate)
   const dataByteLength = pcm16.length * 2
   const buffer = new ArrayBuffer(44 + dataByteLength)
   const view = new DataView(buffer)
@@ -237,7 +274,7 @@ export function useDualAudio(): {
 
   const attachAudioChannel = useCallback(
     async (speaker: SpeakerRole, stream: MediaStream) => {
-      const ctx = new AudioContext()
+      const ctx = new AudioContext({ latencyHint: 'interactive' })
       if (ctx.state === 'suspended') {
         await ctx.resume().catch(() => {})
       }
@@ -246,11 +283,12 @@ export function useDualAudio(): {
 
       // VAD & Live Hybrid-VAD state per channel
       const preRoll: Float32Array[] = []
-      const MAX_PREROLL_FRAMES = 10 // ~420ms
+      const MAX_PREROLL_FRAMES = 12 // ~500ms pre-roll so early syllables never clip
       let speechFrames: Float32Array[] = []
       let isSpeaking = false
       let speechStartAt = 0
       let lastVoiceAt = 0
+      let lastSpeechElapsedLabel = -1
       let liveAccum: Float32Array[] = []
       let liveSamples = 0
       let liveSpeaking = false
@@ -261,7 +299,9 @@ export function useDualAudio(): {
         const merged = mergeFloatChunks(liveAccum, liveSamples)
         liveAccum = []
         liveSamples = 0
-        const pcm16 = downsampleTo16kInt16(merged, sampleRate)
+        const prepared =
+          speaker === 'interviewer' ? normalizeLoopbackSamples(merged) : merged
+        const pcm16 = downsampleTo16kInt16(prepared, sampleRate)
         window.copilotApi.sendLiveSttPcm(speaker, pcm16.buffer as ArrayBuffer)
       }
 
@@ -291,7 +331,11 @@ export function useDualAudio(): {
 
         st.setInterim(speaker, 'Transcribing speech...')
         try {
-          const wavBuffer = encodeWavFromFloatChunks(framesToSend, sampleRate)
+          const wavBuffer = encodeWavFromFloatChunks(
+            framesToSend,
+            sampleRate,
+            speaker === 'interviewer'
+          )
           const result = await window.copilotApi.transcribeAudioChunk({
             audioBuffer: wavBuffer,
             mimeType: 'audio/wav',
@@ -350,15 +394,20 @@ export function useDualAudio(): {
         const st = useAppStore.getState()
         const currentSettings = st.settings
         const effectiveSttProvider = st.runtimeSttProvider ?? currentSettings.stt.provider
-        const threshold = currentSettings.audio.vadThresholdDb
+        // Digital WASAPI system loopback has no room noise floor, so cap sensitivity at <= -56 dB
+        // to capture soft speakers immediately without clipping.
+        const threshold =
+          speaker === 'interviewer'
+            ? Math.min(currentSettings.audio.vadThresholdDb, -56)
+            : currentSettings.audio.vadThresholdDb
         const silenceLimit = currentSettings.audio.silenceDurationMs
-        const maxDuration = currentSettings.audio.maxChunkDurationMs
+        const maxDuration = Math.max(1500, currentSettings.audio.maxChunkDurationMs || 4500)
         const now = Date.now()
         const aboveThreshold = rmsDb >= threshold
         const roundedDb = Math.max(-60, Math.min(0, Math.round(rmsDb)))
 
         if (
-          now - lastMeterUpdateAt >= 100 &&
+          now - lastMeterUpdateAt >= 60 &&
           (Math.abs(roundedDb - lastMeterDb) >= 2 || aboveThreshold !== lastMeterSpeaking)
         ) {
           lastMeterUpdateAt = now
@@ -380,15 +429,15 @@ export function useDualAudio(): {
         if (effectiveSttProvider === 'deepgram') {
           liveAccum.push(pcm)
           liveSamples += pcm.length
-          if (liveSamples >= sampleRate * 0.16) {
+          if (liveSamples >= sampleRate * 0.1) {
             flushLiveChunks()
           }
           return
         }
 
         if (effectiveSttProvider === 'gemini-live-transcribe') {
-          // Hybrid VAD: stream pre-roll + active speech, then immediately send audioStreamEnd
-          // on silence pause so Gemini Live finalizes inputTranscription without stalling on noise.
+          // Hybrid VAD: stream pre-roll + active speech in crisp 100ms frames, then send audioStreamEnd
+          // on silence pause so Gemini Live finalizes quickly without burning quota on long silences.
           if (aboveThreshold) {
             liveLastVoiceAt = now
             if (!liveSpeaking) {
@@ -396,7 +445,7 @@ export function useDualAudio(): {
               const currentInterim =
                 speaker === 'interviewer' ? st.interviewerInterim : st.userInterim
               if (!currentInterim) {
-                st.setInterim(speaker, 'Listening...')
+                st.setInterim(speaker, 'Hearing speech...')
               }
               for (const pre of preRoll) {
                 liveAccum.push(pre)
@@ -406,14 +455,14 @@ export function useDualAudio(): {
             }
             liveAccum.push(pcm)
             liveSamples += pcm.length
-            if (liveSamples >= sampleRate * 0.16) {
+            if (liveSamples >= sampleRate * 0.1) {
               flushLiveChunks()
             }
           } else if (liveSpeaking) {
             if (now - liveLastVoiceAt < silenceLimit) {
               liveAccum.push(pcm)
               liveSamples += pcm.length
-              if (liveSamples >= sampleRate * 0.16) {
+              if (liveSamples >= sampleRate * 0.1) {
                 flushLiveChunks()
               }
             } else {
@@ -421,7 +470,7 @@ export function useDualAudio(): {
               window.copilotApi.endLiveSttTurn(speaker)
               liveSpeaking = false
               const cur = speaker === 'interviewer' ? st.interviewerInterim : st.userInterim
-              if (cur === 'Listening...') {
+              if (cur === 'Hearing speech...' || cur === 'Listening...') {
                 st.setInterim(speaker, '')
               }
             }
@@ -443,11 +492,19 @@ export function useDualAudio(): {
           if (!isSpeaking) {
             isSpeaking = true
             speechStartAt = now
+            lastSpeechElapsedLabel = 0
             speechFrames = [...preRoll, pcm]
             preRoll.length = 0
             useAppStore.getState().setInterim(speaker, 'Capturing speech...')
           } else {
             speechFrames.push(pcm)
+            const secLabel = Math.floor((now - speechStartAt) / 500)
+            if (secLabel > lastSpeechElapsedLabel && secLabel > 0) {
+              lastSpeechElapsedLabel = secLabel
+              useAppStore
+                .getState()
+                .setInterim(speaker, `Capturing speech (${(secLabel * 0.5).toFixed(1)}s)...`)
+            }
             if (now - speechStartAt >= maxDuration) {
               void flushVadSpeech()
             }
@@ -492,13 +549,26 @@ export function useDualAudio(): {
           const chCount = ev.inputBuffer.numberOfChannels
           const len = ev.inputBuffer.length
           const copy = new Float32Array(len)
+          const activeChannels: Float32Array[] = []
+          for (let c = 0; c < chCount; c++) {
+            const ch = ev.inputBuffer.getChannelData(c)
+            let peak = 0
+            for (let i = 0; i < len; i++) {
+              const v = Math.abs(ch[i] || 0)
+              if (v > peak) peak = v
+            }
+            if (peak > 1e-6) activeChannels.push(ch)
+          }
+          const mixCount = Math.max(1, activeChannels.length)
           let sumSq = 0
           for (let i = 0; i < len; i++) {
             let s = 0
-            for (let c = 0; c < chCount; c++) {
-              s += ev.inputBuffer.getChannelData(c)[i] || 0
+            if (activeChannels.length > 0) {
+              for (let c = 0; c < activeChannels.length; c++) {
+                s += activeChannels[c][i] || 0
+              }
+              s /= mixCount
             }
-            s /= Math.max(1, chCount)
             copy[i] = s
             sumSq += s * s
           }

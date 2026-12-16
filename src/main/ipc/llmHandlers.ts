@@ -265,7 +265,7 @@ export function registerLlmHandlers(
 
       const words = text.split(/\s+/)
       const qRegex =
-        /\?$|\b(what|why|how|when|where|which|who|tell me|walk me through|explain|describe|implement|design|compare|difference|have you|can you|could you|would you|do you)\b/i
+        /\?$|\b(what|why|how|when|where|which|who|tell me|walk me through|walk us through|talk me through|talk about|explain|describe|implement|design|architect|architecture|build|write|create|solve|optimize|debug|refactor|scale|calculate|find|given|suppose|imagine|compare|difference|differentiate|tradeoff|trade-off|give me|example of|have you|can you|could you|would you|do you|what happens)\b/i
 
       // Immediate 0ms heuristic resolution for clear questions or short utterances
       if (text.endsWith('?') && words.length >= 2) {
