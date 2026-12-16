@@ -28,14 +28,25 @@ import { useAppStore } from '../store/useAppStore'
 import { AudioModeSelector } from './AudioModeSelector'
 import { MarkdownRenderer } from './MarkdownCodeBlock'
 
-const REFINE_BUTTONS: { action: RefineAction; label: string }[] = [
+const REFINE_BUTTONS: { action: RefineAction; label: string; title?: string; highlight?: boolean }[] = [
+  {
+    action: 'simple',
+    label: 'Make Simpler',
+    title: 'Rewrite in plain spoken English immediately (Ctrl+Shift+M)',
+    highlight: true
+  },
   { action: 'shorter', label: 'Shorter' },
   { action: 'deeper', label: 'Deeper' },
   { action: 'example', label: 'Example' },
-  { action: 'simple', label: 'Simple' },
   { action: 'add-code', label: '+Code' },
   { action: 'add-diagram', label: '+Diagram' }
 ]
+
+const ANSWER_MARKDOWN_COMPONENTS = {
+  strong: ({ children }: { children?: React.ReactNode }) => (
+    <strong className="font-semibold text-amber-300">{children}</strong>
+  )
+}
 
 export const LiveAnswerView: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
@@ -516,6 +527,8 @@ export const LiveAnswerView: React.FC = () => {
             content={currentAnswer}
             fontSize={settings.overlay.fontSize}
             isStreaming={isStreaming}
+            cueMode={settings.overlay.cueMode}
+            componentsOverride={ANSWER_MARKDOWN_COMPONENTS}
           />
         ) : isStreaming ? (
           <div className="flex flex-col gap-2 py-8 text-xs text-sky-300">
@@ -672,6 +685,7 @@ export const LiveAnswerView: React.FC = () => {
                 <button
                   key={btn.action}
                   disabled={isStreaming}
+                  title={btn.title}
                   onClick={() =>
                     void triggerAnswer({
                       questionOverride: currentQuestion,
@@ -679,7 +693,11 @@ export const LiveAnswerView: React.FC = () => {
                       previousAnswer: currentAnswer
                     })
                   }
-                  className="shrink-0 rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-sky-400/40 hover:bg-sky-500/15 hover:text-sky-100 disabled:opacity-40"
+                  className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition disabled:opacity-40 ${
+                    btn.highlight
+                      ? 'border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/30'
+                      : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-sky-400/40 hover:bg-sky-500/15 hover:text-sky-100'
+                  }`}
                 >
                   {btn.label}
                 </button>

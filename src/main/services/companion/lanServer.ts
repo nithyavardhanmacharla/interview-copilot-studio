@@ -202,6 +202,10 @@ function buildMobileHtml(): string {
       line-height: 1.55;
       margin-bottom: 12px;
     }
+    .answer-box strong {
+      color: #fcd34d;
+      font-weight: 600;
+    }
     .answer-box h1, .answer-box h2, .answer-box h3 {
       margin: 12px 0 6px;
       color: #93c5fd;
@@ -297,6 +301,7 @@ function buildMobileHtml(): string {
           <button class="cbtn" onclick="sendCmd({action:'mode',mode:'technical'})">Tech</button>
           <button class="cbtn" onclick="sendCmd({action:'mode',mode:'coding'})">Code</button>
           <button class="cbtn" onclick="sendCmd({action:'mode',mode:'system-design'})">Design</button>
+          <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'simple'})">Simpler</button>
           <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'shorter'})">Shorter</button>
           <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'deeper'})">Deeper</button>
           <button class="cbtn" onclick="sendCmd({action:'refine',refineAction:'add-code'})">+Code</button>

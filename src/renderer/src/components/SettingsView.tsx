@@ -51,6 +51,7 @@ import type {
 } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { AudioModeSelector } from './AudioModeSelector'
+import { PersonaConfigCard } from './PersonaConfigCard'
 
 type SettingsSectionTab = 'ai' | 'audio' | 'stealth' | 'shortcuts'
 
@@ -1349,6 +1350,9 @@ export const SettingsView: React.FC = () => {
                 })}
               </div>
             </section>
+
+            {/* Custom Instructions, Persona & Language Simplicity */}
+            <PersonaConfigCard />
 
             {/* Quick Pipeline Test */}
             <section className="rounded-xl border border-white/10 bg-white/[0.03] p-3">

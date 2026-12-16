@@ -11,7 +11,8 @@ import {
   Sparkles,
   UserCheck
 } from 'lucide-react'
-import type { ActiveTab, InterviewMode } from '../../../shared/types'
+import { LANGUAGE_SIMPLICITY_OPTIONS } from '../../../shared/constants'
+import type { ActiveTab, InterviewMode, LanguageSimplicity } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
 
 const MODES: {
@@ -66,6 +67,7 @@ export const ModeSelector: React.FC = () => {
   const transcriptCount = useAppStore((s) => s.transcript.length)
   const setMode = useAppStore((s) => s.setMode)
   const setActiveTab = useAppStore((s) => s.setActiveTab)
+  const saveSettings = useAppStore((s) => s.saveSettings)
 
   if (focusMode && activeTab === 'live') {
     return null
@@ -129,27 +131,61 @@ export const ModeSelector: React.FC = () => {
         })}
       </div>
 
-      {/* Interview Answer Format Pills */}
+      {/* Interview Answer Format & Language Simplicity Pills */}
       {(activeTab === 'live' || activeTab === 'transcript') && (
-        <div className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto">
-          {MODES.map((m) => {
-            const active = mode === m.id
-            return (
-              <button
-                key={m.id}
-                title={m.hint}
-                onClick={() => setMode(m.id)}
-                className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition ${
-                  active
-                    ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
-                    : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
-                }`}
-              >
-                {m.icon}
-                <span>{m.label}</span>
-              </button>
-            )
-          })}
+        <div className="no-scrollbar flex flex-nowrap items-center justify-between gap-2 overflow-x-auto">
+          <div className="flex shrink-0 items-center gap-1">
+            {MODES.map((m) => {
+              const active = mode === m.id
+              return (
+                <button
+                  key={m.id}
+                  title={m.hint}
+                  onClick={() => setMode(m.id)}
+                  className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition ${
+                    active
+                      ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
+                      : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
+                  }`}
+                >
+                  {m.icon}
+                  <span>{m.label}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div
+            className="flex shrink-0 items-center gap-0.5 rounded-full border border-white/10 bg-slate-900/75 p-0.5"
+            title="Language Simplicity Level for AI Answers"
+          >
+            {LANGUAGE_SIMPLICITY_OPTIONS.map((opt) => {
+              const current = settings.persona.languageSimplicity ?? 'simple-spoken'
+              const active = current === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  title={`${opt.label}: ${opt.description}`}
+                  onClick={() =>
+                    void saveSettings({
+                      ...settings,
+                      persona: {
+                        ...settings.persona,
+                        languageSimplicity: opt.id as LanguageSimplicity
+                      }
+                    })
+                  }
+                  className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold transition ${
+                    active
+                      ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/40'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.shortLabel}
+                </button>
+              )
+            })}
+          </div>
         </div>
       )}
     </div>

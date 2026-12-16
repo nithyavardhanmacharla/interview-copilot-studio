@@ -75,6 +75,8 @@ export type STTProviderId =
 
 export type ProgrammingLanguage = 'Python' | 'C++' | 'Java' | 'TypeScript' | 'C'
 
+export type LanguageSimplicity = 'simple-spoken' | 'balanced' | 'deep-technical'
+
 export type SpeakerRole = 'interviewer' | 'user'
 
 export type AudioCaptureMode = 'system' | 'mic' | 'both'
@@ -98,6 +100,8 @@ export type HotkeyAction =
   | 'modeCoding'
   | 'modeSystemDesign'
   | 'refineShorter'
+  | 'makeSimpler'
+  | 'toggleCueMode'
   | 'moveLeft'
   | 'moveRight'
   | 'toggleHeadless'
@@ -163,6 +167,7 @@ export interface PersonaSettings {
   preferredLanguage: ProgrammingLanguage
   yearsExperience: string
   targetRole: string
+  languageSimplicity: LanguageSimplicity
   toneInstructions: string
   avoidPhrases: string
   useOllamaEmbeddings: boolean
@@ -174,6 +179,7 @@ export interface OverlaySettings {
   fontSize: number // 12 to 20
   autoScroll: boolean
   compactMode: boolean
+  cueMode: boolean
   contentProtection: boolean
   stealthTrayHidden: boolean
   autoPassiveOnListen: boolean

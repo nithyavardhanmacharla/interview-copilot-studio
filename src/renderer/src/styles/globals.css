@@ -52,7 +52,13 @@ body,
 /* Highlight.js & Markdown teleprompter typography */
 .teleprompter-markdown {
   line-height: 1.48;
-  color: #e2e8f0;
+}
+
+.teleprompter-cue-mode h1,
+.teleprompter-cue-mode h2,
+.teleprompter-cue-mode h3,
+.teleprompter-cue-mode blockquote {
+  opacity: 0.72;
 }
 
 .teleprompter-markdown h1,
@@ -84,15 +90,6 @@ body,
 
 .teleprompter-markdown li {
   margin-bottom: 0.3rem;
-}
-
-.teleprompter-markdown strong {
-  color: #f8fafc;
-  font-weight: 700;
-}
-
-.teleprompter-markdown li > strong:first-child {
-  color: #7dd3fc;
 }
 
 .teleprompter-markdown code:not(pre code) {

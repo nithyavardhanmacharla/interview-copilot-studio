@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
@@ -6,29 +6,15 @@ import {
   FolderOpen,
   Plus,
   Search,
-  Trash2,
-  UserCog
+  Trash2
 } from 'lucide-react'
-import type {
-  DocumentKind,
-  ProgrammingLanguage,
-  RagRetrievedChunk
-} from '../../../shared/types'
+import type { DocumentKind, RagRetrievedChunk } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
-
-const LANGUAGES: ProgrammingLanguage[] = [
-  'Python',
-  'C++',
-  'Java',
-  'TypeScript',
-  'C'
-]
+import { PersonaConfigCard } from './PersonaConfigCard'
 
 export const ContextHub: React.FC = () => {
   const documents = useAppStore((s) => s.documents)
-  const settings = useAppStore((s) => s.settings)
   const setDocuments = useAppStore((s) => s.setDocuments)
-  const saveSettings = useAppStore((s) => s.saveSettings)
   const setStatusNotice = useAppStore((s) => s.setStatusNotice)
 
   const [uploadKind, setUploadKind] = useState<DocumentKind>('resume')
@@ -40,13 +26,6 @@ export const ContextHub: React.FC = () => {
 
   const [ragQuery, setRagQuery] = useState('')
   const [ragHits, setRagHits] = useState<RagRetrievedChunk[]>([])
-
-  const [personaDraft, setPersonaDraft] = useState(settings.persona)
-  const [personaSavedMsg, setPersonaSavedMsg] = useState(false)
-
-  useEffect(() => {
-    setPersonaDraft(settings.persona)
-  }, [settings.persona])
 
   const resumeCount = documents.filter((d) => d.kind === 'resume').length
   const jdCount = documents.filter((d) => d.kind === 'jd').length
@@ -108,15 +87,6 @@ export const ContextHub: React.FC = () => {
     if (!ragQuery.trim()) return
     const hits = await window.copilotApi.retrieveRag(ragQuery, 4)
     setRagHits(hits)
-  }
-
-  const handleSavePersona = async (): Promise<void> => {
-    await saveSettings({
-      ...settings,
-      persona: personaDraft
-    })
-    setPersonaSavedMsg(true)
-    setTimeout(() => setPersonaSavedMsg(false), 1600)
   }
 
   return (
@@ -329,119 +299,8 @@ export const ContextHub: React.FC = () => {
         )}
       </section>
 
-      {/* Persona & Speaking Style */}
-      <section className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
-        <h3 className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-slate-100">
-          <UserCog className="h-3.5 w-3.5 text-amber-400" />
-          Answer Style & Coding Language
-        </h3>
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <label className="mb-1 block text-[10px] text-slate-400">
-              Preferred Coding Language
-            </label>
-            <select
-              value={personaDraft.preferredLanguage}
-              onChange={(e) =>
-                setPersonaDraft({
-                  ...personaDraft,
-                  preferredLanguage: e.target.value as ProgrammingLanguage
-                })
-              }
-              className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
-            >
-              {LANGUAGES.map((l) => (
-                <option key={l} value={l}>
-                  {l}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-[10px] text-slate-400">
-              Years of Experience
-            </label>
-            <input
-              type="text"
-              value={personaDraft.yearsExperience}
-              onChange={(e) =>
-                setPersonaDraft({ ...personaDraft, yearsExperience: e.target.value })
-              }
-              className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
-            />
-          </div>
-          <div className="col-span-2">
-            <label className="mb-1 block text-[10px] text-slate-400">Target Job Title</label>
-            <input
-              type="text"
-              value={personaDraft.targetRole}
-              onChange={(e) =>
-                setPersonaDraft({ ...personaDraft, targetRole: e.target.value })
-              }
-              className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
-            />
-          </div>
-          <div className="col-span-2">
-            <label className="mb-1 block text-[10px] text-slate-400">
-              Speaking Style Instructions
-            </label>
-            <textarea
-              rows={2}
-              value={personaDraft.toneInstructions}
-              onChange={(e) =>
-                setPersonaDraft({ ...personaDraft, toneInstructions: e.target.value })
-              }
-              className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
-            />
-          </div>
-          <div className="col-span-2">
-            <label className="mb-1 block text-[10px] text-slate-400">
-              Words to Avoid
-            </label>
-            <input
-              type="text"
-              value={personaDraft.avoidPhrases}
-              onChange={(e) =>
-                setPersonaDraft({ ...personaDraft, avoidPhrases: e.target.value })
-              }
-              className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
-            />
-          </div>
-          <div className="col-span-2 flex items-center justify-between rounded border border-white/10 bg-slate-950/60 px-2.5 py-1.5">
-            <div>
-              <div className="text-[11px] font-medium text-slate-200">
-                Optional Local Ollama Vector Search Boost
-              </div>
-              <div className="text-[10px] text-slate-400">
-                Only enable if Ollama is running with nomic-embed-text
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={personaDraft.useOllamaEmbeddings}
-              onChange={(e) =>
-                setPersonaDraft({
-                  ...personaDraft,
-                  useOllamaEmbeddings: e.target.checked
-                })
-              }
-              className="h-4 w-4 accent-sky-400"
-            />
-          </div>
-        </div>
-
-        <div className="mt-2.5 flex items-center justify-end gap-2">
-          {personaSavedMsg && (
-            <span className="text-[11px] text-emerald-400">Saved!</span>
-          )}
-          <button
-            onClick={() => void handleSavePersona()}
-            className="rounded-md bg-sky-500/25 px-3 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/40"
-          >
-            Save Style Preferences
-          </button>
-        </div>
-      </section>
+      {/* Persona, Language Simplicity & Speaking Style */}
+      <PersonaConfigCard showEmbeddingsToggle />
     </div>
   )
 }

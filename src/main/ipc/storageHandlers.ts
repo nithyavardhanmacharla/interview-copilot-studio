@@ -112,6 +112,13 @@ function mergeSettings(partial?: Partial<AppSettings>): AppSettings {
   if (personaInput.toneInstructions === LEGACY_SPOKEN_TONE) {
     personaInput.toneInstructions = DEFAULT_SETTINGS.persona.toneInstructions
   }
+  if (
+    personaInput.languageSimplicity !== 'simple-spoken' &&
+    personaInput.languageSimplicity !== 'balanced' &&
+    personaInput.languageSimplicity !== 'deep-technical'
+  ) {
+    personaInput.languageSimplicity = DEFAULT_SETTINGS.persona.languageSimplicity
+  }
   const llmInput = { ...(partial?.llm ?? {}) }
   if (llmInput.maxTokens === 1100) {
     llmInput.maxTokens = DEFAULT_SETTINGS.llm.maxTokens

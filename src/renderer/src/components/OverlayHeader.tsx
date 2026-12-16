@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   Ghost,
+  Highlighter,
   Lock,
   Maximize2,
   Mic,
@@ -108,6 +109,13 @@ export const OverlayHeader: React.FC<OverlayHeaderProps> = ({
     const next = !(stealthStatus?.clickThroughEnabled ?? false)
     const status = await window.copilotApi.setGhostMode(next)
     useAppStore.getState().setStealthStatus(status)
+  }
+
+  const toggleCueMode = async (): Promise<void> => {
+    await saveSettings({
+      ...settings,
+      overlay: { ...settings.overlay, cueMode: !settings.overlay.cueMode }
+    })
   }
 
   const handleOpacityChange = async (val: number): Promise<void> => {
@@ -343,6 +351,22 @@ export const OverlayHeader: React.FC<OverlayHeaderProps> = ({
             <span className="hidden md:inline">Screen</span>
           </button>
 
+          {!isCompact && (
+            <button
+              onClick={() => void toggleCueMode()}
+              title="Cue Mode: dim surrounding prose and keep bold trigger words bright amber (Ctrl+Shift+B)"
+              className={`flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] font-semibold transition ${
+                settings.overlay.cueMode
+                  ? 'border border-amber-400/45 bg-amber-500/20 text-amber-200'
+                  : 'bg-white/5 text-slate-300 hover:bg-white/15 hover:text-white'
+              }`}
+            >
+              <Highlighter className="h-3.5 w-3.5 text-amber-300" />
+              <span className="hidden lg:inline">Cue Mode</span>
+              <span className="lg:hidden">Cue</span>
+            </button>
+          )}
+
           {/* Display, Opacity, Ghost & Shortcuts Popover */}
           {!isCompact && (
             <div className="relative" ref={menuRef}>
@@ -386,6 +410,23 @@ export const OverlayHeader: React.FC<OverlayHeaderProps> = ({
                   </div>
 
                   <div className="space-y-1.5">
+                    <button
+                      onClick={() => void toggleCueMode()}
+                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                        settings.overlay.cueMode
+                          ? 'border-amber-400/40 bg-amber-500/20 text-amber-100'
+                          : 'border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/10'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Highlighter className="h-3.5 w-3.5 text-amber-300" />
+                        <span>Cue Mode (Dim Text)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {settings.overlay.cueMode ? 'ON · Ctrl+Shift+B' : 'Ctrl+Shift+B'}
+                      </span>
+                    </button>
+
                     <button
                       onClick={() => void toggleGhost()}
                       className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${

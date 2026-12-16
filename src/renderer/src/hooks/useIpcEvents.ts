@@ -182,6 +182,26 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
             })
           }
           break
+        case 'makeSimpler':
+          if (store.currentAnswer.trim()) {
+            void store.triggerAnswer({
+              questionOverride: store.currentQuestion,
+              refineAction: 'simple',
+              previousAnswer: store.currentAnswer
+            })
+          } else if (store.currentQuestion.trim()) {
+            void store.triggerAnswer({ questionOverride: store.currentQuestion })
+          }
+          break
+        case 'toggleCueMode':
+          void store.saveSettings({
+            ...store.settings,
+            overlay: {
+              ...store.settings.overlay,
+              cueMode: !store.settings.overlay.cueMode
+            }
+          })
+          break
         default:
           break
       }

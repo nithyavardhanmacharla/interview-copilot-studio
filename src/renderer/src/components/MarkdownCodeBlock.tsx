@@ -214,21 +214,37 @@ const PreBlock: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
   )
 }
 
-const MARKDOWN_COMPONENTS = {
-  pre: ({ children }: { children?: React.ReactNode }) => <PreBlock>{children}</PreBlock>,
-  p: ({ children }: { children?: React.ReactNode }) => {
-    const text = extractText(children)
-    const isTldr =
-      text.trimStart().startsWith('TL;DR:') ||
-      text.trimStart().startsWith('1. One-Line Intuition:')
-    if (isTldr) {
-      return (
-        <p className="mb-2.5 rounded-lg border border-sky-400/30 bg-sky-500/12 px-3 py-2 text-sky-100 shadow-sm">
-          {children}
-        </p>
-      )
-    }
-    return <p>{children}</p>
+type MarkdownComponents = NonNullable<React.ComponentProps<typeof ReactMarkdown>['components']>
+
+function buildMarkdownComponents(cueMode: boolean, override?: MarkdownComponents): MarkdownComponents {
+  return {
+    pre: ({ children }: { children?: React.ReactNode }) => <PreBlock>{children}</PreBlock>,
+    strong: ({ children }: { children?: React.ReactNode }) => (
+      <strong className="font-semibold text-amber-300">{children}</strong>
+    ),
+    p: ({ children }: { children?: React.ReactNode }) => {
+      const trimmed = extractText(children).trimStart()
+      const isHighlightLead =
+        trimmed.startsWith('Start saying:') ||
+        trimmed.startsWith('Simple example:') ||
+        trimmed.startsWith('TL;DR:') ||
+        trimmed.startsWith('1. One-Line Intuition:')
+      if (isHighlightLead) {
+        return (
+          <p
+            className={`mb-2 rounded-lg border px-3 py-1.5 shadow-sm transition-colors ${
+              cueMode
+                ? 'border-sky-400/20 bg-sky-500/[0.06] text-slate-400/70'
+                : 'border-sky-400/30 bg-sky-500/12 text-slate-200'
+            }`}
+          >
+            {children}
+          </p>
+        )
+      }
+      return <p>{children}</p>
+    },
+    ...override
   }
 }
 
@@ -236,26 +252,34 @@ interface MarkdownRendererProps {
   content: string
   fontSize?: number
   isStreaming?: boolean
+  cueMode?: boolean
+  componentsOverride?: MarkdownComponents
 }
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(
-  ({ content, fontSize = 14, isStreaming = false }) => {
+  ({ content, fontSize = 14, isStreaming = false, cueMode = false, componentsOverride }) => {
     const normalizedContent = useMemo(() => normalizeMathDelimiters(content), [content])
     const rehypePlugins = useMemo(
       () => (isStreaming ? REHYPE_STREAMING : REHYPE_COMPLETE),
       [isStreaming]
     )
+    const components = useMemo(
+      () => buildMarkdownComponents(cueMode, componentsOverride),
+      [cueMode, componentsOverride]
+    )
 
     return (
       <StreamingContext.Provider value={isStreaming}>
         <div
-          className="teleprompter-markdown"
+          className={`teleprompter-markdown transition-colors ${
+            cueMode ? 'teleprompter-cue-mode text-slate-400/70' : 'text-slate-200'
+          }`}
           style={{ fontSize: `${fontSize}px` }}
         >
           <ReactMarkdown
             remarkPlugins={REMARK_PLUGINS}
             rehypePlugins={rehypePlugins}
-            components={MARKDOWN_COMPONENTS}
+            components={components}
           >
             {normalizedContent}
           </ReactMarkdown>

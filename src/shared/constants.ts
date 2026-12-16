@@ -4,9 +4,36 @@ import type {
   AudioSettings,
   CustomApiProtocol,
   HotkeyAction,
+  LanguageSimplicity,
   LLMProviderId,
   STTProviderId
 } from './types'
+
+export const LANGUAGE_SIMPLICITY_OPTIONS: {
+  id: LanguageSimplicity
+  label: string
+  shortLabel: string
+  description: string
+}[] = [
+  {
+    id: 'simple-spoken',
+    label: 'Simple Spoken',
+    shortLabel: 'Simple',
+    description: 'Short 8–14 word everyday spoken sentences in 3-part teleprompter format'
+  },
+  {
+    id: 'balanced',
+    label: 'Balanced',
+    shortLabel: 'Balanced',
+    description: 'Professional engineering tone with crisp bullet points'
+  },
+  {
+    id: 'deep-technical',
+    label: 'Deep Technical',
+    shortLabel: 'Deep Tech',
+    description: 'Full senior internals, architecture depth & tradeoffs'
+  }
+]
 
 export const AUDIO_CAPTURE_MODES: {
   id: AudioCaptureMode
@@ -73,6 +100,8 @@ export const DEFAULT_HOTKEYS: Record<HotkeyAction, string> = {
   modeCoding: 'CommandOrControl+Shift+3',
   modeSystemDesign: 'CommandOrControl+Shift+4',
   refineShorter: 'CommandOrControl+Shift+E',
+  makeSimpler: 'CommandOrControl+Shift+M',
+  toggleCueMode: 'CommandOrControl+Shift+B',
   moveLeft: 'CommandOrControl+Shift+Left',
   moveRight: 'CommandOrControl+Shift+Right',
   toggleHeadless: 'CommandOrControl+Shift+0'
@@ -96,6 +125,8 @@ export const HOTKEY_LABELS: Record<HotkeyAction, { label: string; category: stri
   scrollDown: { label: 'Scroll Answer Down', category: 'Navigation & Modes' },
   scrollUp: { label: 'Scroll Answer Up', category: 'Navigation & Modes' },
   refineShorter: { label: 'Refine Answer: Shorter Bullets', category: 'Navigation & Modes' },
+  makeSimpler: { label: 'Make Answer Simpler (Spoken)', category: 'Navigation & Modes' },
+  toggleCueMode: { label: 'Toggle Cue-Card Dim Mode', category: 'Overlay & Stealth' },
   modeBehavioral: { label: 'Mode: Behavioral (STAR)', category: 'Navigation & Modes' },
   modeTechnical: { label: 'Mode: Technical / Theory', category: 'Navigation & Modes' },
   modeCoding: { label: 'Mode: Coding / DSA', category: 'Navigation & Modes' },
@@ -441,9 +472,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
     preferredLanguage: 'Python',
     yearsExperience: '4 years',
     targetRole: 'Senior Software Engineer',
+    languageSimplicity: 'simple-spoken',
     toneInstructions:
-      'Structured main points with bold keyword headings, crisp TL;DR, clear and concise.',
-    avoidPhrases: 'synergy, leverage, delve, paradigm shift, tapestry',
+      'Conversational spoken answers with short clear points and bold anchor triggers.',
+    avoidPhrases: 'furthermore, utilize, mitigate, leverage, comprehensive, synergy, delve, paradigm shift, tapestry',
     useOllamaEmbeddings: false,
     ollamaEmbeddingModel: 'nomic-embed-text'
   },
@@ -452,6 +484,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     fontSize: 14,
     autoScroll: true,
     compactMode: false,
+    cueMode: false,
     contentProtection: true,
     stealthTrayHidden: false,
     autoPassiveOnListen: false,
