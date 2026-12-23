@@ -1,4 +1,5 @@
-import { app, BrowserWindow, Menu, nativeImage, screen, Tray } from 'electron'
+import { app, BrowserWindow, Menu, nativeImage, screen, session, Tray } from 'electron'
+import { isLoopbackUrl } from '../shared/offline'
 import { appendFileSync } from 'fs'
 import { join } from 'path'
 import type {
@@ -53,6 +54,7 @@ process.on('unhandledRejection', (reason) => {
 
 let mainWindow: BrowserWindow | null = null
 let snipperWindow: BrowserWindow | null = null
+let captureEpoch = 0
 let tray: Tray | null = null
 let store: LocalDataStore
 let lanServer: LanCompanionServer
@@ -304,7 +306,7 @@ function createMainWindow(): BrowserWindow {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
     }
   })
 
@@ -395,6 +397,7 @@ async function openRegionSnipper(): Promise<void> {
     snipperWindow = null
   }
 
+  const epoch = captureEpoch
   const settings = store.getSettings()
   const cursorPoint = screen.getCursorScreenPoint()
   const explicitDisplay =
@@ -409,6 +412,7 @@ async function openRegionSnipper(): Promise<void> {
     format: 'png',
     displayId: String(display.id)
   })
+  if (epoch !== captureEpoch) return
 
   const win = new BrowserWindow({
     x: display.bounds.x,
@@ -429,7 +433,7 @@ async function openRegionSnipper(): Promise<void> {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
     }
   })
 
@@ -470,6 +474,7 @@ const controller: MainAppController = {
   openSnipper: openRegionSnipper,
 
   submitSnipCrop: (dataUrl: string) => {
+    if (!snipperWindow || snipperWindow.isDestroyed()) return
     if (snipperWindow && !snipperWindow.isDestroyed()) {
       snipperWindow.close()
       snipperWindow = null
@@ -483,6 +488,7 @@ const controller: MainAppController = {
   },
 
   cancelSnip: () => {
+    captureEpoch++
     if (snipperWindow && !snipperWindow.isDestroyed()) {
       snipperWindow.close()
       snipperWindow = null
@@ -761,6 +767,7 @@ async function handleGlobalHotkey(action: HotkeyAction): Promise<void> {
 
     case 'fullScreenAnalyze': {
       try {
+        const epoch = captureEpoch
         const s = store.getSettings()
         const isCrisp = s.overlay.captureResolution === 'crisp'
         const cap = await captureActiveScreenDataUrl(mainWindow, {
@@ -768,7 +775,7 @@ async function handleGlobalHotkey(action: HotkeyAction): Promise<void> {
           format: isCrisp ? 'png' : 'jpeg',
           displayId: s.overlay.targetDisplayId
         })
-        if (mainWindow && !mainWindow.isDestroyed()) {
+        if (epoch === captureEpoch && mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('screen:full-captured', cap)
         }
       } catch (err) {
@@ -806,6 +813,7 @@ app.whenReady().then(() => {
     }
     if (cmd.action === 'full-screen') {
       try {
+        const epoch = captureEpoch
         const s = store.getSettings()
         const isCrisp = s.overlay.captureResolution === 'crisp'
         const cap = await captureActiveScreenDataUrl(mainWindow, {
@@ -813,7 +821,7 @@ app.whenReady().then(() => {
           format: isCrisp ? 'png' : 'jpeg',
           displayId: s.overlay.targetDisplayId
         })
-        if (mainWindow && !mainWindow.isDestroyed()) {
+        if (epoch === captureEpoch && mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('screen:full-captured', cap)
         }
       } catch (err) {
@@ -827,6 +835,19 @@ app.whenReady().then(() => {
   })
   shortcutManager = new GlobalShortcutManager()
 
+  // Never give a navigated page the preload bridge. Offline also blocks
+  // network requests such as external images embedded in generated Markdown.
+  app.on('web-contents-created', (_ev, contents) => {
+    contents.on('will-navigate', (event) => event.preventDefault())
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  })
+  session.defaultSession.webRequest.onBeforeRequest(
+    { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
+    ({ url }, reply) => {
+      const localDev = !app.isPackaged && isLoopbackUrl(url.replace(/^ws/, 'http'))
+      reply({ cancel: Boolean(store.getSettings().llm.offline) && !localDev })
+    }
+  )
   setupSystemAudioLoopback()
 
   const { liveStt } = registerAllHandlers({
@@ -913,6 +934,7 @@ app.whenReady().then(() => {
 })
 
 app.on('will-quit', async () => {
+  store?.flushSync()
   if (zOrderTimer) clearInterval(zOrderTimer)
   if (boundsSaveTimer) clearTimeout(boundsSaveTimer)
   if (reinforceTimer) clearTimeout(reinforceTimer)

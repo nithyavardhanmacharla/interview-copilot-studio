@@ -1,8 +1,11 @@
 import crypto from 'crypto'
 import { app, ipcMain, safeStorage } from 'electron'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync } from 'fs'
 import { join } from 'path'
-import { DEFAULT_SETTINGS } from '../../shared/constants'
+import { DEFAULT_SETTINGS, normalizeGroqModel } from '../../shared/constants'
+import { enforceOfflineSettings, enterOffline } from '../../shared/offline'
+import type { StoreMetadata, Vault } from './vaultFile'
+import { VaultWriter } from './vaultWriter'
 import type {
   ApiKeysPayload,
   ApiKeyStatus,
@@ -15,35 +18,10 @@ import type {
 import { clearAllFailoverCooldowns } from '../services/failoverCache'
 import type { StoredChunk } from '../services/rag/chunker'
 
-interface WindowBounds {
-  x?: number
-  y?: number
-  width: number
-  height: number
-}
+type WindowBounds = StoreMetadata['windowBounds']
 
-interface EncryptedVaultBlob {
-  iv: string
-  tag: string
-  data: string
-}
-
-interface SensitiveVault {
-  documents: ContextDocument[]
-  ragChunks: StoredChunk[]
-  sessions: InterviewSession[]
-}
-
-interface PersistedDatabase {
-  settings: AppSettings
-  windowBounds: WindowBounds
-  encryptedKeys: Record<string, string>
-  encryptedKeyPools?: Record<string, string[]>
-  sealedVaultKey?: string
-  encryptedVault?: EncryptedVaultBlob
-  documents: ContextDocument[]
-  ragChunks: StoredChunk[]
-  sessions: InterviewSession[]
+interface DiskDatabase extends Partial<StoreMetadata>, Partial<Vault> {
+  encryptedVault?: { iv: string; tag: string; data: string }
 }
 
 function parseKeyEntries(raw: string): string[] {
@@ -131,6 +109,7 @@ function mergeSettings(partial?: Partial<AppSettings>): AppSettings {
     ...(partial?.llm?.models ?? {})
   }
   mergedModels.openai = migrateOpenAiLlmModel(mergedModels.openai) || DEFAULT_SETTINGS.llm.models.openai
+  mergedModels.groq = normalizeGroqModel(mergedModels.groq)
 
   const audioInput = { ...(partial?.audio ?? {}) }
   if (audioInput.maxChunkDurationMs === 8000) {
@@ -176,7 +155,7 @@ function mergeSettings(partial?: Partial<AppSettings>): AppSettings {
     activeCustomApiId = sanitizedCustomApis[0]?.id ?? ''
   }
 
-  return {
+  return enforceOfflineSettings({
     audio: { ...DEFAULT_SETTINGS.audio, ...audioInput },
     stt: { ...DEFAULT_SETTINGS.stt, ...sttInput },
     llm: {
@@ -189,186 +168,122 @@ function mergeSettings(partial?: Partial<AppSettings>): AppSettings {
     persona: { ...DEFAULT_SETTINGS.persona, ...personaInput },
     overlay: { ...DEFAULT_SETTINGS.overlay, ...(partial?.overlay ?? {}) },
     hotkeys: { ...DEFAULT_SETTINGS.hotkeys, ...(partial?.hotkeys ?? {}) }
-  }
+  })
 }
 
 export class LocalDataStore {
-  private filePath: string
-  private data: PersistedDatabase
-  private vault: SensitiveVault
+  private data: StoreMetadata = {
+    settings: mergeSettings(),
+    windowBounds: { width: 520, height: 680 },
+    encryptedKeys: {},
+    encryptedKeyPools: {}
+  }
+  private vault: Vault = { documents: [], ragChunks: [], sessions: [] }
   private poolCache = new Map<string, string[]>()
-  private cachedVaultKey: Buffer | null = null
+  private writer?: VaultWriter
+  private readonly filePath: string
 
   constructor() {
     const userDataDir = app.getPath('userData')
     mkdirSync(userDataDir, { recursive: true })
     this.filePath = join(userDataDir, 'studio-store.json')
-    const loaded = this.loadFromDisk()
-    this.data = loaded.db
-    this.vault = loaded.vault
-
-    if (loaded.needsEncryptionMigration && this.isEncryptionAvailable()) {
-      this.saveToDisk()
-    }
-  }
-
-  private getOrCreateVaultKey(): Buffer | null {
-    if (this.cachedVaultKey) return this.cachedVaultKey
-    if (!this.isEncryptionAvailable()) return null
-
-    if (this.data.sealedVaultKey?.startsWith('safe:')) {
-      try {
-        const buf = Buffer.from(this.data.sealedVaultKey.slice(5), 'base64')
-        const hex = safeStorage.decryptString(buf)
-        const keyBuf = Buffer.from(hex, 'hex')
-        if (keyBuf.length === 32) {
-          this.cachedVaultKey = keyBuf
-          return keyBuf
-        }
-      } catch (err) {
-        console.error('[LocalDataStore] Failed to unseal vault key:', err)
-      }
-    }
-
-    const freshKey = crypto.randomBytes(32)
-    const sealed = safeStorage.encryptString(freshKey.toString('hex'))
-    this.data.sealedVaultKey = `safe:${sealed.toString('base64')}`
-    this.cachedVaultKey = freshKey
-    return freshKey
-  }
-
-  private decryptVault(parsed: Partial<PersistedDatabase>): SensitiveVault | null {
-    if (!parsed.encryptedVault || !parsed.sealedVaultKey?.startsWith('safe:')) {
-      return null
-    }
-    if (!this.isEncryptionAvailable()) return null
-
     try {
-      const keyBuf = Buffer.from(
-        safeStorage.decryptString(Buffer.from(parsed.sealedVaultKey.slice(5), 'base64')),
-        'hex'
-      )
-      if (keyBuf.length !== 32) return null
-      this.cachedVaultKey = keyBuf
-
-      const decipher = crypto.createDecipheriv(
-        'aes-256-gcm',
-        keyBuf,
-        Buffer.from(parsed.encryptedVault.iv, 'base64')
-      )
-      decipher.setAuthTag(Buffer.from(parsed.encryptedVault.tag, 'base64'))
-      const plaintext = Buffer.concat([
-        decipher.update(Buffer.from(parsed.encryptedVault.data, 'base64')),
-        decipher.final()
-      ]).toString('utf8')
-
-      const decoded = JSON.parse(plaintext) as Partial<SensitiveVault>
-      return {
-        documents: Array.isArray(decoded.documents) ? decoded.documents : [],
-        ragChunks: Array.isArray(decoded.ragChunks) ? decoded.ragChunks : [],
-        sessions: Array.isArray(decoded.sessions) ? decoded.sessions : []
-      }
-    } catch (err) {
-      console.error('[LocalDataStore] Failed to decrypt local vault:', err)
-      return null
+      this.openVault()
+    } catch (error) {
+      // Never treat an unreadable store as a new one. Window moves, settings
+      // changes and session saves can continue in memory without touching it.
+      this.writer = undefined
+      console.error('[LocalDataStore] Vault unavailable. Changes will remain in memory.', error)
     }
   }
 
-  private loadFromDisk(): {
-    db: PersistedDatabase
-    vault: SensitiveVault
-    needsEncryptionMigration: boolean
-  } {
-    const emptyVault: SensitiveVault = { documents: [], ragChunks: [], sessions: [] }
-    const fallbackDb: PersistedDatabase = {
-      settings: mergeSettings(),
-      windowBounds: { width: 520, height: 680 },
-      encryptedKeys: {},
-      encryptedKeyPools: {},
-      documents: [],
-      ragChunks: [],
-      sessions: []
+  private openVault(): void {
+    const parsed: DiskDatabase = existsSync(this.filePath)
+      ? JSON.parse(readFileSync(this.filePath, 'utf8'))
+      : {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid local database')
     }
-
-    if (!existsSync(this.filePath)) {
-      return { db: fallbackDb, vault: emptyVault, needsEncryptionMigration: false }
+    // Older versions represented the Offline preset solely by choosing Ollama.
+    // Only migrate saved choices. New hybrid configurations set offline=false.
+    const legacyOllama = parsed.settings?.llm?.provider === 'ollama' &&
+      parsed.settings.llm.offline === undefined
+    const settings = mergeSettings(parsed.settings)
+    this.data = {
+      settings: legacyOllama ? enterOffline(settings) : settings,
+      windowBounds: parsed.windowBounds ?? this.data.windowBounds,
+      encryptedKeys: parsed.encryptedKeys ?? {},
+      encryptedKeyPools: parsed.encryptedKeyPools ?? {},
+      sealedVaultKey: parsed.sealedVaultKey
     }
+    if (!this.osEncryptionReady()) return
 
-    try {
-      const raw = readFileSync(this.filePath, 'utf8')
-      const parsed = JSON.parse(raw) as Partial<PersistedDatabase>
-      const decryptedVault = this.decryptVault(parsed)
-
-      const plainDocuments = Array.isArray(parsed.documents) ? parsed.documents : []
-      const plainChunks = Array.isArray(parsed.ragChunks) ? parsed.ragChunks : []
-      const plainSessions = Array.isArray(parsed.sessions) ? parsed.sessions : []
-      const hasPlainData =
-        plainDocuments.length > 0 || plainChunks.length > 0 || plainSessions.length > 0
-
-      const vault: SensitiveVault = decryptedVault ?? {
-        documents: plainDocuments,
-        ragChunks: plainChunks,
-        sessions: plainSessions
+    const profiles = this.data.settings.llm.customApis
+    let needsMigration = profiles.some((api) => api.headersJson)
+    let key: Buffer
+    if (parsed.encryptedVault !== undefined) {
+      if (!parsed.sealedVaultKey?.startsWith('safe:')) throw new Error('Missing vault key')
+      const sealed = Buffer.from(parsed.sealedVaultKey.slice(5), 'base64')
+      key = Buffer.from(safeStorage.decryptString(sealed), 'hex')
+      const { iv, tag, data } = parsed.encryptedVault
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64'), {
+        authTagLength: 16
+      })
+      decipher.setAuthTag(Buffer.from(tag, 'base64'))
+      const decoded = JSON.parse(
+        decipher.update(data, 'base64', 'utf8') + decipher.final('utf8')
+      ) as Vault & { customHeaders?: Record<string, string> }
+      if (![decoded.documents, decoded.ragChunks, decoded.sessions].every(Array.isArray)) {
+        throw new Error('Invalid vault structure')
       }
-
-      const db: PersistedDatabase = {
-        settings: mergeSettings(parsed.settings),
-        windowBounds: parsed.windowBounds ?? fallbackDb.windowBounds,
-        encryptedKeys: parsed.encryptedKeys ?? {},
-        encryptedKeyPools: parsed.encryptedKeyPools ?? {},
-        sealedVaultKey: parsed.sealedVaultKey,
-        encryptedVault: parsed.encryptedVault,
-        documents: decryptedVault ? [] : plainDocuments,
-        ragChunks: decryptedVault ? [] : plainChunks,
-        sessions: decryptedVault ? [] : plainSessions
+      for (const api of profiles) {
+        const headers = decoded.customHeaders?.[api.id]
+        if (typeof headers === 'string') api.headersJson = headers
       }
-
-      return {
-        db,
-        vault,
-        needsEncryptionMigration: !decryptedVault && hasPlainData
-      }
-    } catch (err) {
-      console.error('[LocalDataStore] Failed to parse store, using defaults:', err)
-      return { db: fallbackDb, vault: emptyVault, needsEncryptionMigration: false }
-    }
-  }
-
-  private saveToDisk(): void {
-    const vaultKey = this.getOrCreateVaultKey()
-    let diskDb: PersistedDatabase
-
-    if (vaultKey) {
-      const iv = crypto.randomBytes(12)
-      const cipher = crypto.createCipheriv('aes-256-gcm', vaultKey, iv)
-      const plaintext = Buffer.from(JSON.stringify(this.vault), 'utf8')
-      const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
-      const tag = cipher.getAuthTag()
-
-      this.data.encryptedVault = {
-        iv: iv.toString('base64'),
-        tag: tag.toString('base64'),
-        data: ciphertext.toString('base64')
-      }
-      diskDb = {
-        ...this.data,
-        documents: [],
-        ragChunks: [],
-        sessions: []
+      this.vault = {
+        documents: decoded.documents,
+        ragChunks: decoded.ragChunks,
+        sessions: decoded.sessions
       }
     } else {
-      delete this.data.encryptedVault
-      diskDb = {
-        ...this.data,
-        documents: this.vault.documents,
-        ragChunks: this.vault.ragChunks,
-        sessions: this.vault.sessions
+      // Older builds could leave legacy plaintext arrays even alongside a
+      // sealed key. A missing ciphertext without those arrays is ambiguous.
+      if (parsed.sealedVaultKey && ![parsed.documents, parsed.ragChunks, parsed.sessions].every(Array.isArray)) {
+        throw new Error('Missing encrypted vault')
       }
+      this.vault = {
+        documents: parsed.documents ?? [],
+        ragChunks: parsed.ragChunks ?? [],
+        sessions: parsed.sessions ?? []
+      }
+      if (!Object.values(this.vault).every(Array.isArray)) throw new Error('Invalid legacy vault')
+      needsMigration ||= Object.values(this.vault).some((items) => items.length > 0)
+      key = crypto.randomBytes(32)
+      const sealed = safeStorage.encryptString(key.toString('hex'))
+      this.data.sealedVaultKey = `safe:${sealed.toString('base64')}`
     }
 
-    const tmpPath = `${this.filePath}.tmp`
-    writeFileSync(tmpPath, JSON.stringify(diskDb, null, 2), 'utf8')
-    renameSync(tmpPath, this.filePath)
+    const migrateSecret = (secret: string): string => {
+      if (!secret.startsWith('plain:')) return secret
+      needsMigration = true
+      return this.encryptSecretValue(Buffer.from(secret.slice(6), 'base64').toString('utf8'))
+    }
+    for (const [slot, secret] of Object.entries(this.data.encryptedKeys)) {
+      this.data.encryptedKeys[slot] = migrateSecret(secret)
+    }
+    for (const [slot, pool] of Object.entries(this.data.encryptedKeyPools ?? {})) {
+      this.data.encryptedKeyPools![slot] = pool.map(migrateSecret)
+    }
+
+    this.writer = new VaultWriter(this.filePath, key, this.data, this.vault)
+    if (needsMigration) {
+      this.writer.schedule()
+      this.flushSync()
+    }
+  }
+
+  flushSync(): void {
+    this.writer?.flushSync()
   }
 
   getSettings(): AppSettings {
@@ -394,7 +309,7 @@ export class LocalDataStore {
         }
       }
     }
-    this.saveToDisk()
+    this.writer?.schedule()
     return this.data.settings
   }
 
@@ -404,24 +319,27 @@ export class LocalDataStore {
 
   setWindowBounds(bounds: WindowBounds): void {
     this.data.windowBounds = bounds
-    this.saveToDisk()
+    this.writer?.schedule()
   }
 
-  isEncryptionAvailable(): boolean {
+  private osEncryptionReady(): boolean {
     try {
-      return safeStorage.isEncryptionAvailable()
+      return (
+        safeStorage.isEncryptionAvailable() &&
+        (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend?.() !== 'basic_text')
+      )
     } catch {
       return false
     }
   }
 
+  isEncryptionAvailable(): boolean {
+    return Boolean(this.writer) && this.osEncryptionReady()
+  }
+
   private encryptSecretValue(rawValue: string): string {
-    if (this.isEncryptionAvailable()) {
-      const encrypted = safeStorage.encryptString(rawValue)
-      return `safe:${encrypted.toString('base64')}`
-    }
-    const encoded = Buffer.from(rawValue, 'utf8').toString('base64')
-    return `plain:${encoded}`
+    const encrypted = safeStorage.encryptString(rawValue)
+    return `safe:${encrypted.toString('base64')}`
   }
 
   private decryptSecretValue(stored: string, label: string): string {
@@ -430,9 +348,6 @@ export class LocalDataStore {
         if (!this.isEncryptionAvailable()) return ''
         const buf = Buffer.from(stored.slice(5), 'base64')
         return safeStorage.decryptString(buf)
-      }
-      if (stored.startsWith('plain:')) {
-        return Buffer.from(stored.slice(6), 'base64').toString('utf8')
       }
       return ''
     } catch (err) {
@@ -443,6 +358,10 @@ export class LocalDataStore {
 
   private setSecretPool(slot: string, keys: string[]): void {
     const clean = parseKeyEntries(keys.join('\n'))
+    if (!this.isEncryptionAvailable()) {
+      this.poolCache.set(slot, clean)
+      return
+    }
     this.poolCache.delete(slot)
     if (!this.data.encryptedKeyPools) {
       this.data.encryptedKeyPools = {}
@@ -452,7 +371,7 @@ export class LocalDataStore {
       delete this.data.encryptedKeys[slot]
       delete this.data.encryptedKeyPools[slot]
       this.poolCache.set(slot, [])
-      this.saveToDisk()
+      this.writer?.schedule()
       return
     }
 
@@ -460,10 +379,10 @@ export class LocalDataStore {
     this.data.encryptedKeyPools[slot] = encryptedList
     this.data.encryptedKeys[slot] = encryptedList[0]
     this.poolCache.set(slot, clean)
-    this.saveToDisk()
+    this.writer?.schedule()
   }
 
-  private getSecretPool(slot: string): string[] {
+  private getSecretPool(slot: string, forEdit = false): string[] {
     const cached = this.poolCache.get(slot)
     if (cached !== undefined) return cached
 
@@ -475,25 +394,27 @@ export class LocalDataStore {
           ? [this.data.encryptedKeys[slot]]
           : []
 
-    const decodedList = parseKeyEntries(
-      rawStoredList
-        .map((s) => this.decryptSecretValue(s, slot))
-        .filter(Boolean)
-        .join('\n')
-    )
-    this.poolCache.set(slot, decodedList)
+    const values = rawStoredList.map((s) => this.decryptSecretValue(s, slot))
+    const decodedList = parseKeyEntries(values.join('\n'))
+    if (values.every(Boolean)) {
+      this.poolCache.set(slot, decodedList)
+    } else if (forEdit && this.isEncryptionAvailable()) {
+      // A temporary OS decryption failure must not silently truncate a pool
+      // when the user adds or removes another key.
+      throw new Error('Cannot edit a partially locked API key pool. Restore OS key access first.')
+    }
     return decodedList
   }
 
   private addSecretPool(slot: string, rawInput: string): void {
     const incoming = parseKeyEntries(rawInput)
     if (incoming.length === 0) return
-    const existing = this.getSecretPool(slot)
+    const existing = this.getSecretPool(slot, true)
     this.setSecretPool(slot, [...existing, ...incoming])
   }
 
   private removeSecretPoolAt(slot: string, index: number): void {
-    const existing = this.getSecretPool(slot)
+    const existing = this.getSecretPool(slot, true)
     if (index < 0 || index >= existing.length) return
     const next = existing.filter((_, idx) => idx !== index)
     this.setSecretPool(slot, next)
@@ -598,7 +519,7 @@ export class LocalDataStore {
   setDocumentsAndChunks(docs: ContextDocument[], chunks: StoredChunk[]): void {
     this.vault.documents = docs
     this.vault.ragChunks = chunks
-    this.saveToDisk()
+    this.writer?.schedule()
   }
 
   getRagChunks(): StoredChunk[] {
@@ -613,20 +534,18 @@ export class LocalDataStore {
     if (this.data.settings.overlay.incognitoMode) {
       return this.vault.sessions
     }
-    const idx = this.vault.sessions.findIndex((s) => s.id === session.id)
-    if (idx >= 0) {
-      this.vault.sessions[idx] = session
-    } else {
-      this.vault.sessions.unshift(session)
-    }
-    this.vault.sessions = this.vault.sessions.slice(0, 100)
-    this.saveToDisk()
+    const sessions = this.vault.sessions.slice()
+    const idx = sessions.findIndex((s) => s.id === session.id)
+    if (idx >= 0) sessions[idx] = session
+    else sessions.unshift(session)
+    this.vault.sessions = sessions.slice(0, 100)
+    this.writer?.schedule()
     return this.vault.sessions
   }
 
   deleteSession(sessionId: string): InterviewSession[] {
     this.vault.sessions = this.vault.sessions.filter((s) => s.id !== sessionId)
-    this.saveToDisk()
+    this.writer?.schedule()
     return this.vault.sessions
   }
 
@@ -635,15 +554,26 @@ export class LocalDataStore {
     sessions: InterviewSession[]
     keyStatuses: ApiKeyStatus[]
   } {
-    this.vault = { documents: [], ragChunks: [], sessions: [] }
+    if (!this.writer && existsSync(this.filePath)) {
+      throw new Error('Cannot clear the locked database. Unlock OS storage and restart the app first.')
+    }
+    const replacementKey = includeKeys && this.isEncryptionAvailable()
+      ? crypto.randomBytes(32)
+      : undefined
+    if (replacementKey) {
+      this.data.sealedVaultKey = this.encryptSecretValue(replacementKey.toString('hex'))
+    }
+    this.vault.documents = []
+    this.vault.ragChunks = []
+    this.vault.sessions = []
     if (includeKeys) {
       this.data.encryptedKeys = {}
       this.data.encryptedKeyPools = {}
       this.poolCache.clear()
-      delete this.data.sealedVaultKey
-      this.cachedVaultKey = null
+      for (const api of this.data.settings.llm.customApis) api.headersJson = ''
     }
-    this.saveToDisk()
+    this.writer?.schedule()
+    this.writer?.flushSync(replacementKey)
     return {
       docs: [],
       sessions: [],
@@ -654,7 +584,8 @@ export class LocalDataStore {
 
 export function registerStorageHandlers(
   store: LocalDataStore,
-  onSettingsChanged: (settings: AppSettings) => void
+  onSettingsChanged: (settings: AppSettings) => void,
+  onBeforeWipe?: () => void
 ): void {
   ipcMain.handle('storage:get-settings', () => store.getSettings())
 
@@ -729,12 +660,23 @@ export function registerStorageHandlers(
     return store.saveSession(session)
   })
 
+  ipcMain.handle('storage:upsert-session', (_ev, session: InterviewSession) => {
+    if (store.getSettings().overlay.incognitoMode) return false
+    store.saveSession(session)
+    return true
+  })
+
   ipcMain.handle('storage:delete-session', (_ev, sessionId: string) => {
     return store.deleteSession(sessionId)
   })
 
   ipcMain.handle('storage:wipe-all', (_ev, includeKeys = false) => {
+    onBeforeWipe?.()
     clearAllFailoverCooldowns()
-    return store.wipeAllLocalData(Boolean(includeKeys))
+    return {
+      ...store.wipeAllLocalData(Boolean(includeKeys)),
+      settings: store.getSettings(),
+      customKeyStatuses: store.getCustomApiKeyStatuses()
+    }
   })
 }

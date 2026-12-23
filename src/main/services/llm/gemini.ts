@@ -10,6 +10,10 @@ import type { LLMProvider, LLMStreamParams } from './types'
 
 const clientCache = new Map<string, GoogleGenAI>()
 
+export function clearGeminiClients(): void {
+  clientCache.clear()
+}
+
 function getClient(apiKey: string): GoogleGenAI {
   let client = clientCache.get(apiKey)
   if (!client) {

@@ -6,6 +6,8 @@ export const localWhisperProvider: STTBatchProvider = {
     const endpoint =
       params.endpointUrl?.trim() || 'http://localhost:8000/v1/audio/transcriptions'
     return postMultipartTranscription({
+      signal: params.signal,
+      offline: params.offline,
       providerLabel: 'Custom / Local Whisper',
       endpoint,
       apiKey: params.apiKey,

@@ -5,6 +5,12 @@ interface OpenAICompatibleConfig {
   endpoint: string
   allowEmptyKey?: boolean
   extraHeaders?: Record<string, string>
+  completionOptions?: {
+    max_completion_tokens: number
+    temperature: number
+    reasoning_effort?: string
+    include_reasoning?: boolean
+  }
   isReasoningModel?: (model: string) => boolean
   resolveReasoningEffort?: (model: string, params: LLMStreamParams) => string | undefined
 }
@@ -46,7 +52,9 @@ export async function streamOpenAICompatible(
     stream: true
   }
 
-  if (reasoning) {
+  if (config.completionOptions) {
+    Object.assign(body, config.completionOptions)
+  } else if (reasoning) {
     const effort = config.resolveReasoningEffort?.(params.model, params)
     body.max_completion_tokens =
       effort && effort !== 'none' && effort !== 'minimal'

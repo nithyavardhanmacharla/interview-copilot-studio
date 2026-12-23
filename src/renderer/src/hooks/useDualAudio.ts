@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef } from 'react'
 import type { SpeakerRole, STTProviderId } from '../../../shared/types'
-import { useAppStore } from '../store/useAppStore'
+import { formatTranscriptContext, useAppStore } from '../store/useAppStore'
+import { GROQ_DEFAULT_MODEL } from '../../../shared/constants'
 import type { SpeechRecognitionInstance } from '../env'
+import { SpeechQueue } from './speechQueue'
+import { MicPauseDetector, normalizeMicrophoneSamples, openMicrophone } from './microphone'
 
 const WORKLET_PROCESSOR_CODE = `
 class VadPcmProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.frameCount = 0;
     this.sumSq = 0;
     this.samples = 0;
-    this.pcmBuffer = [];
+    this.pcmBuffer = new Float32Array(2048);
+    this.startedAt = 0;
   }
   process(inputs) {
     const input = inputs[0];
@@ -39,19 +42,16 @@ class VadPcmProcessor extends AudioWorkletProcessor {
       }
       this.sumSq += s * s;
       this.samples += 1;
-      this.pcmBuffer.push(s);
-    }
-    this.frameCount += 1;
-    // Post ~every 42ms (at 48kHz, 128 samples/quantum => ~16 quanta)
-    if (this.frameCount >= 16) {
-      const rms = Math.sqrt(this.sumSq / Math.max(1, this.samples));
+      if (this.samples === 1) this.startedAt = currentTime + i / sampleRate;
+      this.pcmBuffer[this.samples - 1] = s;
+      if (this.samples < this.pcmBuffer.length) continue;
+      const rms = Math.sqrt(this.sumSq / this.samples);
       const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5));
-      const chunk = new Float32Array(this.pcmBuffer);
-      this.port.postMessage({ rmsDb, pcm: chunk }, [chunk.buffer]);
-      this.frameCount = 0;
+      const chunk = this.pcmBuffer;
+      this.port.postMessage({ rmsDb, pcm: chunk, startedAt: this.startedAt }, [chunk.buffer]);
       this.sumSq = 0;
       this.samples = 0;
-      this.pcmBuffer = [];
+      this.pcmBuffer = new Float32Array(2048);
     }
     return true;
   }
@@ -131,20 +131,22 @@ function normalizeLoopbackSamples(samples: Float32Array): Float32Array {
     return samples
   }
   const gain = Math.min(10, 0.45 / maxAbs)
-  const out = new Float32Array(samples.length)
+  // Both callers own their merged buffer. Normalize in place to avoid a second copy.
   for (let i = 0; i < samples.length; i++) {
-    out[i] = Math.max(-0.95, Math.min(0.95, samples[i] * gain))
+    samples[i] = Math.max(-0.95, Math.min(0.95, samples[i] * gain))
   }
-  return out
+  return samples
 }
 
-function encodeWavFromFloatChunks(
+export function encodeWavFromFloatChunks(
   chunks: Float32Array[],
   inputSampleRate: number,
-  normalizeLoopback = false
+  speaker: SpeakerRole
 ): ArrayBuffer {
   const merged = mergeFloatChunks(chunks)
-  const prepared = normalizeLoopback ? normalizeLoopbackSamples(merged) : merged
+  const prepared = speaker === 'interviewer'
+    ? normalizeLoopbackSamples(merged)
+    : normalizeMicrophoneSamples(merged)
 
   const pcm16 = downsampleTo16kInt16(prepared, inputSampleRate)
   const dataByteLength = pcm16.length * 2
@@ -180,7 +182,12 @@ interface ChannelPipeline {
   speaker: SpeakerRole
   stream: MediaStream
   ctx: AudioContext
+  reset: () => void
   cleanup: () => void
+}
+
+function isLiveProvider(provider: STTProviderId): boolean {
+  return provider === 'deepgram' || provider === 'gemini-live-transcribe'
 }
 
 export function useDualAudio(): {
@@ -194,12 +201,17 @@ export function useDualAudio(): {
   const speechRecRef = useRef<SpeechRecognitionInstance | null>(null)
   const isListeningRef = useRef(false)
   const isStartingRef = useRef(false)
-  const lastLiveKeyRef = useRef('')
+  const streams = useRef(new Map<SpeakerRole, string>())
+  const queue = useRef(new SpeechQueue())
   const activeMicDeviceRef = useRef<string>('default')
+  const micEchoCancellation = useRef(false)
   const channelSyncQueueRef = useRef<Promise<void>>(Promise.resolve())
 
   const stopWebSpeech = useCallback(() => {
     if (speechRecRef.current) {
+      speechRecRef.current.onresult = null
+      speechRecRef.current.onerror = null
+      speechRecRef.current.onend = null
       try {
         speechRecRef.current.stop()
       } catch {
@@ -210,8 +222,26 @@ export function useDualAudio(): {
     useAppStore.getState().setInterim('user', '')
   }, [])
 
+  const startLive = useCallback((speaker: SpeakerRole) => {
+    const state = useAppStore.getState()
+    if (!state.isListening || state.sessionTransitioning || state.settings.llm.offline ||
+      !isLiveProvider(state.runtimeSttProvider ?? state.settings.stt.provider)) return
+    const id = crypto.randomUUID()
+    streams.current.set(speaker, id)
+    void window.copilotApi.startLiveSttStream(speaker, id).catch((err) => {
+      if (streams.current.get(speaker) !== id) return
+      streams.current.delete(speaker)
+      useAppStore.getState().setStatusNotice({
+        type: 'error', text: `Live transcription failed: ${err instanceof Error ? err.message : String(err)}`
+      })
+    })
+  }, [])
+
   const stopListening = useCallback(async () => {
     isListeningRef.current = false
+    window.copilotApi.warmGroqConnection?.(false)
+    streams.current.clear()
+    queue.current.cancel()
     useAppStore.getState().setListening(false)
     useAppStore.getState().setInterim('interviewer', '')
     useAppStore.getState().setInterim('user', '')
@@ -222,52 +252,44 @@ export function useDualAudio(): {
       userSpeaking: false
     })
 
-    for (const ch of channelsRef.current) {
-      try {
+    const channels = channelsRef.current
+    channelsRef.current = []
+    stopWebSpeech()
+    await Promise.all([
+      window.copilotApi.stopLiveSttStream().catch(() => {}),
+      ...channels.map((ch) => {
         ch.cleanup()
         ch.stream.getTracks().forEach((t) => t.stop())
-        await ch.ctx.close().catch(() => {})
-      } catch {
-        // ignore
-      }
-    }
-    channelsRef.current = []
-
-    stopWebSpeech()
-    await window.copilotApi.stopLiveSttStream().catch(() => {})
+        return ch.ctx.close().catch(() => {})
+      })
+    ])
   }, [stopWebSpeech])
 
   const handleUtteranceTranscript = useCallback(
-    async (
+    (
       speaker: SpeakerRole,
       rawText: string,
       latencyMs: number,
-      providerTag?: string
+      providerTag?: string,
+      speechEndedAt?: number
     ) => {
       const cleaned = rawText.trim()
-      if (!cleaned) return
-      if (HALLUCINATION_SET.has(cleaned.toLowerCase())) return
-
       const store = useAppStore.getState()
+      if (!store.isListening || store.sessionTransitioning) return
+      if (!cleaned || HALLUCINATION_SET.has(cleaned.toLowerCase())) {
+        store.setInterim(speaker, '')
+        return
+      }
       store.addTranscriptEntry({
         id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         speaker,
         text: cleaned,
         timestamp: Date.now(),
+        ...(speechEndedAt !== undefined ? { speechEndedAt } : {}),
         isFinal: true,
         sttLatencyMs: latencyMs,
         provider: providerTag ?? (store.runtimeSttProvider || store.settings.stt.provider)
       })
-
-      if (speaker === 'interviewer' && store.settings.audio.autoTriggerAnswer) {
-        const candidateQ = useAppStore.getState().pendingAutoQuestion || cleaned
-        const isQuestion = await window.copilotApi.checkIsQuestion(candidateQ)
-        if (isQuestion && !useAppStore.getState().isStreaming) {
-          void useAppStore.getState().triggerAnswer({
-            questionOverride: candidateQ
-          })
-        }
-      }
     },
     []
   )
@@ -280,14 +302,46 @@ export function useDualAudio(): {
       }
       const source = ctx.createMediaStreamSource(stream)
       const sampleRate = ctx.sampleRate
+      const micTrack = speaker === 'user' ? stream.getAudioTracks()[0] : undefined
+      let silentTimer: ReturnType<typeof setTimeout> | undefined
+      const micWarning = {
+        type: 'info' as const,
+        text: 'No microphone signal yet. Speak near the mic, check mute, or choose another input in Audio settings.'
+      }
+      const warnSilentMic = (): void => {
+        const state = useAppStore.getState()
+        if (state.isListening && !state.sessionTransitioning && state.settings.audio.captureMicrophone &&
+            state.statusNotice?.type !== 'error') {
+          state.setStatusNotice(micWarning)
+        }
+      }
+      const clearMicWarning = (): void => {
+        clearTimeout(silentTimer)
+        silentTimer = undefined
+        const state = useAppStore.getState()
+        if (state.statusNotice === micWarning) state.setStatusNotice(null)
+      }
 
       // VAD & Live Hybrid-VAD state per channel
       const preRoll: Float32Array[] = []
-      const MAX_PREROLL_FRAMES = 12 // ~500ms pre-roll so early syllables never clip
+      const MAX_PREROLL_FRAMES = Math.ceil(sampleRate * 0.5 / 2048)
       let speechFrames: Float32Array[] = []
+      let voicedSamples = 0
       let isSpeaking = false
       let speechStartAt = 0
       let lastVoiceAt = 0
+      let quietSamples = 0
+      const micPause = new MicPauseDetector()
+      let preparing = false
+      let answerPreviewId: string | undefined
+      let attempts = 0
+      let lastAttemptAt = 0
+      const discardPreview = (): void => {
+        if (answerPreviewId) void window.copilotApi.abortLlmStream(answerPreviewId).catch(() => {})
+        answerPreviewId = undefined
+        if (preparing) queue.current.discard(speaker)
+        preparing = false
+      }
       let lastSpeechElapsedLabel = -1
       let liveAccum: Float32Array[] = []
       let liveSamples = 0
@@ -300,16 +354,26 @@ export function useDualAudio(): {
         liveAccum = []
         liveSamples = 0
         const prepared =
-          speaker === 'interviewer' ? normalizeLoopbackSamples(merged) : merged
+          speaker === 'interviewer' ? normalizeLoopbackSamples(merged) : normalizeMicrophoneSamples(merged)
         const pcm16 = downsampleTo16kInt16(prepared, sampleRate)
         window.copilotApi.sendLiveSttPcm(speaker, pcm16.buffer as ArrayBuffer)
       }
 
-      const flushVadSpeech = async (): Promise<void> => {
+      // A split at the maximum clip duration is not an observed speech ending.
+      const flushVadSpeech = (speechEndedAt?: number): void => {
         if (speechFrames.length === 0) return
+        micPause.reset()
+        attempts = 0
+        lastAttemptAt = 0
+        if (speechEndedAt === undefined) discardPreview()
         const framesToSend = speechFrames
-        const durationMs = Math.max(180, Date.now() - speechStartAt)
+        // A 40 ms key click plus 450 ms of trailing silence is still a click.
+        // Use voiced samples for the microphone, excluding pre-roll and the pause.
+        const durationMs = speaker === 'user'
+          ? Math.round(voicedSamples * 1000 / sampleRate)
+          : Math.max(180, Date.now() - speechStartAt)
         speechFrames = []
+        voicedSamples = 0
         isSpeaking = false
 
         const st = useAppStore.getState()
@@ -320,62 +384,47 @@ export function useDualAudio(): {
           activeProvider === 'gemini-live-transcribe' ||
           activeProvider === 'web-speech'
         ) {
+          discardPreview()
           st.setInterim(speaker, '')
           return
         }
-        const minSpeechMs = Math.max(120, st.settings.audio.minSpeechDurationMs ?? 350)
+        const minSpeechMs = Math.max(100, st.settings.audio.minSpeechDurationMs ?? 200)
         if (durationMs < minSpeechMs) {
+          discardPreview()
           st.setInterim(speaker, '')
           return
         }
 
         st.setInterim(speaker, 'Transcribing speech...')
         try {
-          const wavBuffer = encodeWavFromFloatChunks(
-            framesToSend,
-            sampleRate,
-            speaker === 'interviewer'
-          )
-          const result = await window.copilotApi.transcribeAudioChunk({
+          const wavBuffer = encodeWavFromFloatChunks(framesToSend, sampleRate, speaker)
+          queue.current.submit({
             audioBuffer: wavBuffer,
             mimeType: 'audio/wav',
             speaker,
             durationMs,
-            providerOverride: st.runtimeSttProvider ?? undefined
+            providerOverride: activeProvider
+          }, (result) => {
+            const state = useAppStore.getState()
+            const audio = state.settings.audio
+            if (!state.isListening || state.sessionTransitioning ||
+                !(speaker === 'interviewer' ? audio.captureSystemAudio : audio.captureMicrophone)) return
+            if (result.fallbackNotice) {
+              state.setStatusNotice({ type: 'info', text: result.fallbackNotice })
+            }
+            if (result.error) {
+              state.setInterim(speaker, '')
+              state.setStatusNotice({ type: 'error', text: result.error })
+              return
+            }
+            state.setActiveSttTarget(result.provider, result.model ?? null)
+            const label = result.model ? `${result.provider}/${result.model}` : result.provider
+            handleUtteranceTranscript(speaker, result.text, result.latencyMs, label, speechEndedAt)
           })
-
-          if (result.fallbackNotice) {
-            useAppStore.getState().setStatusNotice({
-              type: 'info',
-              text: result.fallbackNotice
-            })
-          }
-
-          if (result.error) {
-            useAppStore.getState().setInterim(speaker, '')
-            useAppStore.getState().setStatusNotice({
-              type: 'error',
-              text: result.error
-            })
-            return
-          }
-
-          useAppStore.getState().setActiveSttTarget(result.provider, result.model ?? null)
-
-          if (result.text) {
-            const providerLabel = result.model
-              ? `${result.provider}/${result.model}`
-              : result.provider
-            await handleUtteranceTranscript(
-              speaker,
-              result.text,
-              result.latencyMs,
-              providerLabel
-            )
-          } else {
-            useAppStore.getState().setInterim(speaker, '')
-          }
+          preparing = false
+          answerPreviewId = undefined
         } catch (err) {
+          discardPreview()
           useAppStore.getState().setInterim(speaker, '')
           useAppStore.getState().setStatusNotice({
             type: 'error',
@@ -389,11 +438,17 @@ export function useDualAudio(): {
       let lastMeterSpeaking = false
 
       const processAudioFrame = (rmsDb: number, pcm: Float32Array): void => {
-        if (!isListeningRef.current) return
+        if (!isListeningRef.current || !Number.isFinite(rmsDb) || !pcm.length) return
 
         const st = useAppStore.getState()
+        if (st.sessionTransitioning) return
         const currentSettings = st.settings
         const effectiveSttProvider = st.runtimeSttProvider ?? currentSettings.stt.provider
+        if (currentSettings.llm.offline && effectiveSttProvider !== 'local-whisper') return
+        if (!(speaker === 'interviewer' ? currentSettings.audio.captureSystemAudio : currentSettings.audio.captureMicrophone)) return
+        if (micTrack && rmsDb > -90 && (silentTimer !== undefined || st.statusNotice === micWarning)) {
+          clearMicWarning()
+        }
         // Digital WASAPI system loopback has no room noise floor, so cap sensitivity at <= -56 dB
         // to capture soft speakers immediately without clipping.
         const threshold =
@@ -403,7 +458,12 @@ export function useDualAudio(): {
         const silenceLimit = currentSettings.audio.silenceDurationMs
         const maxDuration = Math.max(1500, currentSettings.audio.maxChunkDurationMs || 4500)
         const now = Date.now()
-        const aboveThreshold = rmsDb >= threshold
+        const micQuestion = speaker === 'user' && !currentSettings.audio.captureSystemAudio &&
+          effectiveSttProvider === 'groq-whisper' && currentSettings.audio.autoTriggerAnswer &&
+          currentSettings.audio.earlyTranscription !== false && st.activeTab !== 'mock'
+        const aboveThreshold = micQuestion && isSpeaking
+          ? micPause.isVoiced(rmsDb, threshold, pcm.length, sampleRate)
+          : rmsDb >= threshold
         const roundedDb = Math.max(-60, Math.min(0, Math.round(rmsDb)))
 
         if (
@@ -488,6 +548,9 @@ export function useDualAudio(): {
         }
 
         if (aboveThreshold) {
+          discardPreview()
+          quietSamples = 0
+          voicedSamples += pcm.length
           lastVoiceAt = now
           if (!isSpeaking) {
             isSpeaking = true
@@ -495,6 +558,10 @@ export function useDualAudio(): {
             lastSpeechElapsedLabel = 0
             speechFrames = [...preRoll, pcm]
             preRoll.length = 0
+            if (effectiveSttProvider === 'groq-whisper' && !currentSettings.llm.offline &&
+                currentSettings.audio.earlyTranscription !== false) {
+              window.copilotApi.warmGroqConnection?.()
+            }
             useAppStore.getState().setInterim(speaker, 'Capturing speech...')
           } else {
             speechFrames.push(pcm)
@@ -506,13 +573,62 @@ export function useDualAudio(): {
                 .setInterim(speaker, `Capturing speech (${(secLabel * 0.5).toFixed(1)}s)...`)
             }
             if (now - speechStartAt >= maxDuration) {
-              void flushVadSpeech()
+              flushVadSpeech()
             }
           }
         } else if (isSpeaking) {
           speechFrames.push(pcm)
-          if (now - lastVoiceAt >= silenceLimit) {
-            void flushVadSpeech()
+          quietSamples += pcm.length
+          const quietMs = now - lastVoiceAt
+          const { audio } = currentSettings
+          // Count samples rather than wall-clock callback jitter. Two clean
+          // frames suffice. Near the noise floor retain an extra audio frame.
+          const clearPause = quietSamples >= sampleRate * (rmsDb < threshold - 3 ? 0.08 : 0.12)
+          const canPrepare = effectiveSttProvider === 'groq-whisper' &&
+            currentSettings.stt.provider === 'groq-whisper' && !currentSettings.llm.offline &&
+            audio.earlyTranscription !== false && audio.autoTriggerAnswer &&
+            st.activeTab !== 'mock' && !st.answerHeld && !st.isStreaming &&
+            speaker === (audio.captureSystemAudio ? 'interviewer' : 'user')
+          if (preparing && !canPrepare) discardPreview()
+          if (quietMs >= silenceLimit) {
+            flushVadSpeech(lastVoiceAt)
+          } else if (canPrepare && !preparing && clearPause && silenceLimit >= 250 &&
+                     attempts < 2 && (attempts === 0 || now - lastAttemptAt >= 310) &&
+                     voicedSamples * 1000 >= sampleRate * Math.max(450, audio.minSpeechDurationMs ?? 200)) {
+            // Overlap the upload with silence detection. Keep collecting every
+            // frame so speech resuming before the pause never splits a question.
+            lastAttemptAt = now
+            attempts++
+            try {
+              preparing = queue.current.prepare({
+                audioBuffer: encodeWavFromFloatChunks(speechFrames, sampleRate, speaker),
+                mimeType: 'audio/wav', speaker, providerOverride: 'groq-whisper',
+                durationMs: Math.round(voicedSamples * 1000 / sampleRate)
+              }, (text, id) => {
+                const current = useAppStore.getState()
+                const { llm, audio } = current.settings
+                const remaining = audio.silenceDurationMs - (Date.now() - lastVoiceAt)
+                // Only a clear, complete question near the end of the pause.
+                // The full transcript and settings are checked again at commit.
+                if (!preparing || remaining < 15 || remaining > 210 ||
+                    !current.isListening || current.sessionTransitioning || current.answerHeld ||
+                    current.isStreaming || current.activeTab !== 'live' || current.mode === 'mock' ||
+                    current.screenshotQueue.length || current.pendingAutoQuestion ||
+                    !audio.autoTriggerAnswer || audio.earlyTranscription === false ||
+                    current.settings.stt.provider !== 'groq-whisper' || llm.offline ||
+                    llm.provider !== 'groq' || llm.models.groq !== GROQ_DEFAULT_MODEL ||
+                    !text.endsWith('?') || text.split(/\s+/).length < 4 || text.length > 1200 ||
+                    !window.copilotApi.prepareSpokenAnswer) return
+                answerPreviewId = id
+                void window.copilotApi.prepareSpokenAnswer({
+                  requestId: id, speechEndedAt: lastVoiceAt, mode: current.mode, question: text,
+                  transcriptContext: formatTranscriptContext([...current.transcript, { text, speaker }])
+                }).catch(() => {})
+              })
+            } catch {
+              // Fall through to the ordinary full-clip submission on pause.
+              preparing = false
+            }
           }
         } else {
           preRoll.push(pcm)
@@ -523,6 +639,7 @@ export function useDualAudio(): {
       }
 
       let workletNode: AudioWorkletNode | null = null
+      let discardBefore = 0
       let workletUrl: string | null = null
       let scriptNode: ScriptProcessorNode | null = null
       const silentGain = ctx.createGain()
@@ -536,6 +653,7 @@ export function useDualAudio(): {
         await ctx.audioWorklet.addModule(workletUrl)
         workletNode = new AudioWorkletNode(ctx, 'vad-pcm-processor')
         workletNode.port.onmessage = (ev) => {
+          if (ev.data.startedAt < discardBefore) return
           const { rmsDb, pcm } = ev.data as { rmsDb: number; pcm: Float32Array }
           processAudioFrame(rmsDb, pcm)
         }
@@ -581,12 +699,46 @@ export function useDualAudio(): {
         silentGain.connect(ctx.destination)
       }
 
+      const cleanup = (): void => {
+        discardPreview()
+        if (micTrack) {
+          clearMicWarning()
+          micTrack.onmute = null
+        }
+        if (workletNode) workletNode.port.onmessage = null
+        if (scriptNode) scriptNode.onaudioprocess = null
+        stream.getAudioTracks().forEach((track) => { track.onended = null })
+        workletNode?.disconnect()
+        scriptNode?.disconnect()
+        source.disconnect()
+        silentGain.disconnect()
+        if (workletUrl) URL.revokeObjectURL(workletUrl)
+      }
+      const audio = useAppStore.getState().settings.audio
+      if (!isListeningRef.current || channelsRef.current.some((ch) => ch.speaker === speaker) ||
+          !(speaker === 'user' ? audio.captureMicrophone : audio.captureSystemAudio)) {
+        cleanup()
+        stream.getTracks().forEach((t) => t.stop())
+        await ctx.close().catch(() => {})
+        return
+      }
+
+      if (micTrack) {
+        silentTimer = setTimeout(warnSilentMic, 7000)
+        micTrack.onmute = warnSilentMic
+      }
       stream.getAudioTracks().forEach((track) => {
         track.onended = () => {
           if (isListeningRef.current) {
+            if (micTrack) {
+              clearMicWarning()
+              useAppStore.getState().setAudioLevels({ userDb: -60, userSpeaking: false })
+            }
             useAppStore.getState().setStatusNotice({
               type: 'error',
-              text: `${speaker === 'interviewer' ? 'System audio' : 'Microphone'} stream ended unexpectedly.`
+              text: micTrack
+                ? 'Microphone disconnected. Choose a working input in Audio settings or restart listening.'
+                : 'System audio stream ended unexpectedly.'
             })
           }
         }
@@ -596,34 +748,33 @@ export function useDualAudio(): {
         speaker,
         stream,
         ctx,
-        cleanup: () => {
-          if (liveSpeaking) {
-            flushLiveChunks()
-            window.copilotApi.endLiveSttTurn(speaker)
-            liveSpeaking = false
-          }
-          if (isSpeaking && speechFrames.length > 0) {
-            void flushVadSpeech()
-          }
-          workletNode?.disconnect()
-          scriptNode?.disconnect()
-          source.disconnect()
-          silentGain.disconnect()
-          if (workletUrl) URL.revokeObjectURL(workletUrl)
+        cleanup,
+        reset: () => {
+          discardPreview()
+          micPause.reset()
+          attempts = 0
+          lastAttemptAt = 0
+          discardBefore = ctx.currentTime
+          speechFrames = []
+          voicedSamples = 0
+          preRoll.length = 0
+          isSpeaking = false
+          liveAccum = []
+          liveSamples = 0
+          liveSpeaking = false
         }
       })
 
       // Connect Live STT after audio nodes attach so dB meters and pre-roll buffer capture immediately
-      const currentState = useAppStore.getState()
-      const activeStt = currentState.runtimeSttProvider ?? currentState.settings.stt.provider
-      if (activeStt === 'deepgram' || activeStt === 'gemini-live-transcribe') {
-        void window.copilotApi.startLiveSttStream(speaker)
-      }
+      startLive(speaker)
     },
-    [handleUtteranceTranscript]
+    [handleUtteranceTranscript, startLive]
   )
 
   const stopChannel = useCallback(async (speaker: SpeakerRole) => {
+    streams.current.delete(speaker)
+    queue.current.cancel(speaker)
+    const stopped = window.copilotApi.stopLiveSttStream(speaker).catch(() => {})
     const remaining: ChannelPipeline[] = []
     const toStop: ChannelPipeline[] = []
     for (const ch of channelsRef.current) {
@@ -648,7 +799,7 @@ export function useDualAudio(): {
         ? { interviewerDb: -60, interviewerSpeaking: false }
         : { userDb: -60, userSpeaking: false }
     )
-    await window.copilotApi.stopLiveSttStream(speaker).catch(() => {})
+    await stopped
   }, [])
 
   const startSystemChannel = useCallback(async (): Promise<string | null> => {
@@ -677,42 +828,26 @@ export function useDualAudio(): {
   const startMicChannel = useCallback(
     async (micDeviceId: string): Promise<string | null> => {
       if (channelsRef.current.some((c) => c.speaker === 'user')) return null
+      let micStream: MediaStream | undefined
       try {
-        let micStream: MediaStream
-        try {
-          micStream = await navigator.mediaDevices.getUserMedia({
-            audio:
-              micDeviceId && micDeviceId !== 'default'
-                ? {
-                    deviceId: { exact: micDeviceId },
-                    echoCancellation: true,
-                    noiseSuppression: true
-                  }
-                : {
-                    echoCancellation: true,
-                    noiseSuppression: true
-                  }
-          })
-        } catch (exactErr) {
-          if (micDeviceId && micDeviceId !== 'default') {
-            micStream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true
-              }
-            })
-          } else {
-            throw exactErr
-          }
-        }
+        const { captureSystemAudio } = useAppStore.getState().settings.audio
+        const opened = await openMicrophone(micDeviceId, captureSystemAudio)
+        micStream = opened.stream
         if (!isListeningRef.current || !useAppStore.getState().settings.audio.captureMicrophone) {
           micStream.getTracks().forEach((t) => t.stop())
           return null
         }
         activeMicDeviceRef.current = micDeviceId || 'default'
+        micEchoCancellation.current = captureSystemAudio
         await attachAudioChannel('user', micStream)
+        if (opened.usedDefault && isListeningRef.current) {
+          useAppStore.getState().setStatusNotice({
+            type: 'info', text: 'Selected microphone unavailable. Listening on the system default microphone.'
+          })
+        }
         return null
       } catch (err) {
+        micStream?.getTracks().forEach((t) => t.stop())
         return `Microphone capture failed: ${err instanceof Error ? err.message : String(err)}`
       }
     },
@@ -721,7 +856,10 @@ export function useDualAudio(): {
 
   const startWebSpeechIfNeeded = useCallback((): string | null => {
     if (speechRecRef.current) return null
-    const stt = useAppStore.getState().settings.stt
+    const state = useAppStore.getState()
+    const { stt, audio, llm } = state.settings
+    if (!state.isListening || state.sessionTransitioning || llm.offline ||
+        stt.provider !== 'web-speech' || !audio.captureMicrophone) return null
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
     if (!SpeechRec) {
       return 'Web Speech API is unavailable in this Electron build. Choose Groq, Gemini, OpenAI, Deepgram, or Local Whisper.'
@@ -731,12 +869,13 @@ export function useDualAudio(): {
     rec.interimResults = true
     rec.lang = stt.language || 'en-US'
     rec.onresult = (event) => {
+      if (speechRecRef.current !== rec) return
       let interim = ''
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i]
         const text = res[0]?.transcript ?? ''
         if (res.isFinal) {
-          void handleUtteranceTranscript('user', text, 0)
+          handleUtteranceTranscript('user', text, 0)
         } else {
           interim += text
         }
@@ -755,6 +894,8 @@ export function useDualAudio(): {
       const curState = useAppStore.getState()
       if (
         isListeningRef.current &&
+        speechRecRef.current === rec &&
+        !curState.sessionTransitioning && !curState.settings.llm.offline &&
         curState.settings.stt.provider === 'web-speech' &&
         curState.settings.audio.captureMicrophone
       ) {
@@ -788,6 +929,8 @@ export function useDualAudio(): {
     isListeningRef.current = true
     state.setListening(true)
     state.setStatusNotice(null)
+    if (stt.provider === 'groq-whisper' && !state.settings.llm.offline &&
+        audio.earlyTranscription !== false) window.copilotApi.warmGroqConnection?.()
 
     if (overlay.autoPassiveOnListen) {
       void window.copilotApi.setInteractionMode('passive')
@@ -796,15 +939,12 @@ export function useDualAudio(): {
     const errors: string[] = []
 
     try {
-      if (audio.captureSystemAudio) {
-        const err = await startSystemChannel()
-        if (err) errors.push(err)
-      }
-
-      if (audio.captureMicrophone) {
-        const err = await startMicChannel(audio.micDeviceId)
-        if (err) errors.push(err)
-      }
+      const startErrors = await Promise.all([
+        audio.captureSystemAudio ? startSystemChannel() : null,
+        audio.captureMicrophone ? startMicChannel(audio.micDeviceId) : null
+      ])
+      if (!isListeningRef.current) return
+      for (const err of startErrors) if (err) errors.push(err)
 
       if (stt.provider === 'web-speech' && audio.captureMicrophone) {
         const err = startWebSpeechIfNeeded()
@@ -863,7 +1003,8 @@ export function useDualAudio(): {
 
       const hasMic = channelsRef.current.some((c) => c.speaker === 'user')
       const micDeviceChanged =
-        hasMic && activeMicDeviceRef.current !== (audio.micDeviceId || 'default')
+        hasMic && (activeMicDeviceRef.current !== (audio.micDeviceId || 'default') ||
+          micEchoCancellation.current !== audio.captureSystemAudio)
       if (audio.captureMicrophone && (!hasMic || micDeviceChanged)) {
         if (micDeviceChanged) await stopChannel('user')
         const err = await startMicChannel(audio.micDeviceId)
@@ -901,33 +1042,74 @@ export function useDualAudio(): {
     stopWebSpeech
   ])
 
+  // Subscribe synchronously. A React effect after paint is too late to prevent
+  // in-flight callbacks from appending old speech to a new session.
+  useEffect(() => useAppStore.subscribe((state, prev) => {
+    if (!state.isListening || !prev.isListening) return
+    const sttChanged = state.settings.stt !== prev.settings.stt &&
+      JSON.stringify(state.settings.stt) !== JSON.stringify(prev.settings.stt)
+    if (
+      state.sessionEpoch === prev.sessionEpoch &&
+      state.sessionTransitioning === prev.sessionTransitioning &&
+      state.runtimeSttProvider === prev.runtimeSttProvider &&
+      !sttChanged
+    ) return
+
+    streams.current.clear()
+    queue.current.cancel()
+    for (const ch of channelsRef.current) ch.reset()
+    stopWebSpeech()
+    state.setInterim('interviewer', '')
+    void window.copilotApi.stopLiveSttStream().catch(() => {})
+    if (state.sessionTransitioning) return
+    for (const ch of channelsRef.current) startLive(ch.speaker)
+    const err = startWebSpeechIfNeeded()
+    if (err) state.setStatusNotice({ type: 'error', text: err })
+  }), [startLive, startWebSpeechIfNeeded, stopWebSpeech])
+
   useEffect(() => {
-    const liveKey = `${settings.stt.provider}|${settings.stt.geminiLiveModel}|${settings.stt.deepgramModel}|${settings.stt.language}`
-    if (!isListening) {
-      lastLiveKeyRef.current = liveKey
-      return
-    }
-    if (lastLiveKeyRef.current === liveKey) return
-    lastLiveKeyRef.current = liveKey
-
-    const isLiveNow =
-      settings.stt.provider === 'deepgram' ||
-      settings.stt.provider === 'gemini-live-transcribe'
-
-    if (isLiveNow) {
-      for (const ch of channelsRef.current) {
-        void window.copilotApi.startLiveSttStream(ch.speaker)
+    return window.copilotApi.onLiveSttEvent((ev) => {
+      const store = useAppStore.getState()
+      if (!store.isListening || store.sessionTransitioning || store.settings.llm.offline ||
+          !ev.streamId || streams.current.get(ev.speaker) !== ev.streamId) return
+      if (ev.speaker === 'interviewer'
+        ? !store.settings.audio.captureSystemAudio
+        : !store.settings.audio.captureMicrophone) return
+      if (ev.fallbackToBatchProvider) {
+        store.setInterim('interviewer', '')
+        store.setInterim('user', '')
+        store.setRuntimeSttProvider(ev.fallbackToBatchProvider)
+        store.setActiveSttTarget(ev.fallbackToBatchProvider, null)
+        if (ev.fallbackNotice) {
+          store.setStatusNotice({ type: 'info', text: ev.fallbackNotice })
+        }
+        return
       }
-    } else {
-      void window.copilotApi.stopLiveSttStream().catch(() => {})
-    }
-  }, [
-    isListening,
-    settings.stt.provider,
-    settings.stt.geminiLiveModel,
-    settings.stt.deepgramModel,
-    settings.stt.language
-  ])
+      if (ev.fallbackNotice) {
+        store.setStatusNotice({ type: 'info', text: ev.fallbackNotice })
+      }
+      if (ev.error) {
+        store.setInterim(ev.speaker, '')
+        store.setStatusNotice({ type: 'error', text: ev.error })
+        return
+      }
+      store.setActiveSttTarget(ev.provider, ev.model ?? null)
+      if (!ev.isFinal) {
+        store.setInterim(ev.speaker, ev.text)
+        return
+      }
+      store.addTranscriptEntry({
+        id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        speaker: ev.speaker,
+        speakerLabel: ev.speakerLabel,
+        text: ev.text,
+        timestamp: Date.now(),
+        isFinal: true,
+        sttLatencyMs: ev.latencyMs,
+        provider: ev.model ? `${ev.provider}/${ev.model}` : ev.provider
+      })
+    })
+  }, [])
 
   useEffect(() => {
     return () => {

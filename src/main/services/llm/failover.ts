@@ -1,4 +1,10 @@
-import { LLM_PROVIDERS } from '../../../shared/constants'
+import {
+  GROQ_CHAT_MODELS,
+  GROQ_VISION_MODEL,
+  LLM_PROVIDERS,
+  normalizeGroqModel
+} from '../../../shared/constants'
+import { isCloudModel, requireLoopback } from '../../../shared/offline'
 import type {
   CustomApiProfile,
   GeminiThinkingLevel,
@@ -52,7 +58,7 @@ const SAME_PROVIDER_LLM_FALLBACKS: Record<
     'gemini-3.8-flash',
     'gemini-2.5-flash'
   ],
-  groq: ['llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct'],
+  groq: GROQ_CHAT_MODELS,
   openai: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-5.6-luna'],
   anthropic: ['claude-3-5-haiku-latest', 'claude-3-7-sonnet-latest'],
   openrouter: ['google/gemini-2.5-flash', 'openai/gpt-6-luna', 'anthropic/claude-3.7-sonnet']
@@ -68,6 +74,7 @@ const CLOUD_PROVIDER_ORDER: Exclude<LLMProviderId, 'ollama' | 'custom'>[] = [
 
 interface OllamaCacheEntry {
   baseUrl: string
+  offline: boolean
   tags: string[]
   checkedAt: number
 }
@@ -77,22 +84,24 @@ let ollamaCache: OllamaCacheEntry | null = null
 async function getCachedOllamaTags(
   baseUrl: string,
   timeoutMs: number,
-  fetchTagsFn: typeof fetchOllamaTags = fetchOllamaTags
+  fetchTagsFn: typeof fetchOllamaTags = fetchOllamaTags,
+  offline = false
 ): Promise<string[]> {
   const ttlMs = ollamaCache && ollamaCache.tags.length > 0 ? 30_000 : 15_000
   if (
     ollamaCache &&
     ollamaCache.baseUrl === baseUrl &&
+    ollamaCache.offline === offline &&
     Date.now() - ollamaCache.checkedAt < ttlMs
   ) {
     return ollamaCache.tags
   }
   try {
-    const tags = await fetchTagsFn(baseUrl, timeoutMs)
-    ollamaCache = { baseUrl, tags, checkedAt: Date.now() }
+    const tags = await fetchTagsFn(baseUrl, timeoutMs, offline)
+    ollamaCache = { baseUrl, offline, tags, checkedAt: Date.now() }
     return tags
   } catch {
-    ollamaCache = { baseUrl, tags: [], checkedAt: Date.now() }
+    ollamaCache = { baseUrl, offline, tags: [], checkedAt: Date.now() }
     return []
   }
 }
@@ -150,7 +159,7 @@ function isVisionCompatible(
     case 'anthropic':
       return true
     case 'groq':
-      return lower.includes('scout') || lower.includes('vision') || lower.includes('llama-4')
+      return lower === GROQ_VISION_MODEL
     case 'openai':
       return !lower.startsWith('o3-') && !lower.startsWith('o1')
     case 'openrouter':
@@ -164,9 +173,12 @@ function isVisionCompatible(
 
 function getConfiguredModel(
   store: LocalDataStore,
-  providerId: LLMProviderId
+  providerId: LLMProviderId,
+  override?: string
 ): string {
   const settings = store.getSettings()
+  if (providerId === 'groq') return normalizeGroqModel(override || settings.llm.models.groq)
+  if (override) return override
   if (providerId === 'openrouter') {
     return settings.llm.openrouterCustomModel.trim() || settings.llm.models.openrouter
   }
@@ -210,17 +222,27 @@ export async function buildLlmCandidates(
     fetchTagsFn?: typeof fetchOllamaTags
   }
 ): Promise<{ primary: LlmCandidate; ordered: LlmCandidate[] }> {
-  const includeCrossProvider = options?.includeCrossProvider ?? true
   const settings = store.getSettings()
-  const primaryProvider = settings.llm.provider
+  const offline = settings.llm.offline
+  const includeCrossProvider = !offline && (options?.includeCrossProvider ?? true)
+  const primaryProvider = offline ? 'ollama' : settings.llm.provider
+  if (offline) requireLoopback(settings.llm.ollamaBaseUrl, 'Ollama')
   const customApis = settings.llm.customApis ?? []
   const activeCustomProfile =
     primaryProvider === 'custom'
       ? customApis.find((a) => a.id === settings.llm.activeCustomApiId) ?? customApis[0]
       : undefined
 
-  const primaryModel =
-    options?.preferredModelOverride || getConfiguredModel(store, primaryProvider)
+  let primaryModel = getConfiguredModel(store, primaryProvider, options?.preferredModelOverride)
+  if (hasImages && primaryProvider === 'groq' && !isVisionCompatible('groq', primaryModel)) {
+    if (!settings.llm.autoFallback) {
+      throw new Error('GPT-OSS only accepts text. Select Qwen in Groq settings or enable automatic fallback for screenshots.')
+    }
+    primaryModel = GROQ_VISION_MODEL
+  }
+  if (offline && isCloudModel(primaryModel)) {
+    throw new Error('Choose a local Ollama model in Offline mode.')
+  }
 
   const primaryKeys =
     primaryProvider === 'ollama'
@@ -361,7 +383,8 @@ export async function buildLlmCandidates(
     const tags = await getCachedOllamaTags(
       settings.llm.ollamaBaseUrl,
       500,
-      options?.fetchTagsFn
+      options?.fetchTagsFn,
+      offline
     )
     const orderedTags = hasImages
       ? [
@@ -370,6 +393,7 @@ export async function buildLlmCandidates(
         ]
       : tags
     for (const tag of orderedTags.slice(0, 4)) {
+      if (offline && isCloudModel(tag)) continue
       pushUnique({ provider: 'ollama', model: tag, keyIndex: 0 }, true)
     }
   } else if (primaryProvider === 'custom') {
@@ -397,7 +421,9 @@ export async function buildLlmCandidates(
 
       const configured = getConfiguredModel(store, altProvider)
       pushAllKeysForModel(altProvider, configured, altKeys, altIndices)
-      for (const m of SAME_PROVIDER_LLM_FALLBACKS[altProvider].slice(0, 2)) {
+      const alternates = SAME_PROVIDER_LLM_FALLBACKS[altProvider]
+      const compatible = hasImages ? alternates.filter((m) => isVisionCompatible(altProvider, m)) : alternates
+      for (const m of compatible.slice(0, 2)) {
         pushAllKeysForModel(altProvider, m, altKeys, altIndices)
       }
     }
@@ -427,7 +453,7 @@ async function buildLazyOllamaFallbackCandidates(
   fetchTagsFn: typeof fetchOllamaTags = fetchOllamaTags
 ): Promise<LlmCandidate[]> {
   const settings = store.getSettings()
-  if (settings.llm.provider === 'ollama' || !settings.llm.autoFallback) {
+  if (settings.llm.offline || settings.llm.provider === 'ollama' || !settings.llm.autoFallback) {
     return []
   }
   const tags = await getCachedOllamaTags(settings.llm.ollamaBaseUrl, 450, fetchTagsFn)
@@ -492,7 +518,8 @@ export async function streamWithFailover(options: {
 }): Promise<LlmResolvedInfo> {
   const settings = options.store.getSettings()
   const hasImages = Boolean(options.hasImages)
-  const includeCrossProvider = options.includeCrossProvider ?? true
+  const offline = settings.llm.offline
+  const includeCrossProvider = !offline && (options.includeCrossProvider ?? true)
   const includeOllamaFallback = options.includeOllamaFallback ?? true
   const streamFn = options.streamProviderFn ?? streamFromProvider
 
@@ -519,6 +546,10 @@ export async function streamWithFailover(options: {
 
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i]
+      // A mode change can arrive while the preceding attempt or tag lookup is pending.
+      if (offline !== options.store.getSettings().llm.offline) {
+        throw new Error('Provider mode changed. Retry in the selected mode.')
+      }
       if (options.streamParams.signal?.aborted) {
         throw new Error('Request aborted')
       }
@@ -601,10 +632,6 @@ export async function streamWithFailover(options: {
 
       const callerSignal = options.streamParams.signal
       const attemptController = new AbortController()
-      const onCallerAbort = (): void => {
-        attemptController.abort(callerSignal?.reason ?? new Error('Request aborted'))
-      }
-      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
 
       const attemptTtftMs = computeAttemptTtftTimeoutMs({
         explicitTimeoutMs: options.ttftTimeoutMs,
@@ -616,27 +643,23 @@ export async function streamWithFailover(options: {
             : undefined
       })
 
-      let ttftTimer: ReturnType<typeof setTimeout> | null = null
-      let timedOutBeforeFirstToken = false
-      const clearTtftTimer = (): void => {
-        if (ttftTimer !== null) {
-          clearTimeout(ttftTimer)
-          ttftTimer = null
-        }
+      // Bound the wait even if an SDK ignores abortSignal. After the first
+      // token, allow long answers but stop a completely stalled connection.
+      const { promise: stopped, reject } = Promise.withResolvers<never>()
+      const stop = (reason: unknown): void => {
+        if (attemptController.signal.aborted) return
+        reject(reason)
+        attemptController.abort(reason)
       }
-
-      const ttftRacePromise = new Promise<never>((_resolve, reject) => {
-        ttftTimer = setTimeout(() => {
-          if (!emittedAny && !callerSignal?.aborted) {
-            timedOutBeforeFirstToken = true
-            const timeoutErr = new Error(
-              `${candidate.provider}/${candidate.model} TTFT timeout after ${attemptTtftMs}ms`
-            )
-            attemptController.abort(timeoutErr)
-            reject(timeoutErr)
-          }
-        }, attemptTtftMs)
-      })
+      const onCallerAbort = (): void => stop(callerSignal?.reason ?? new Error('Request aborted'))
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+      const ttftTimer = setTimeout(() => {
+        stop(new Error(`${candidate.provider}/${candidate.model} TTFT timeout after ${attemptTtftMs}ms`))
+      }, attemptTtftMs)
+      let idleTimer: NodeJS.Timeout | undefined
+      const onIdle = (): void => {
+        stop(new Error(`${candidate.provider}/${candidate.model} stopped responding for 60 seconds.`))
+      }
 
       try {
         const providerPromise = streamFn(candidate.provider, {
@@ -645,25 +668,25 @@ export async function streamWithFailover(options: {
           model: candidate.model,
           apiKey: candidate.apiKey,
           baseUrl: candidate.customProfile?.baseUrl ?? settings.llm.ollamaBaseUrl,
+          offline,
           customProfile: candidate.customProfile,
           onDelta: (chunk: string) => {
-            if (!chunk || timedOutBeforeFirstToken || attemptController.signal.aborted) {
+            if (!chunk || attemptController.signal.aborted) {
               return
             }
             if (!emittedAny) {
               emittedAny = true
-              clearTtftTimer()
+              clearTimeout(ttftTimer)
+              idleTimer = setTimeout(onIdle, 60000)
               llmCooldowns.markSuccess(cacheKey)
               options.onResolved?.(resolvedInfo)
             }
+            idleTimer?.refresh()
             options.streamParams.onDelta(chunk)
           }
         })
 
-        // Prevent unhandled rejection if TTFT timeout rejects before socket closes
-        void providerPromise.catch(() => {})
-
-        await Promise.race([providerPromise, ttftRacePromise])
+        await Promise.race([providerPromise, stopped])
 
         if (callerSignal?.aborted) {
           throw new Error('Request aborted')
@@ -698,7 +721,8 @@ export async function streamWithFailover(options: {
           throw err
         }
       } finally {
-        clearTtftTimer()
+        clearTimeout(ttftTimer)
+        clearTimeout(idleTimer)
         callerSignal?.removeEventListener('abort', onCallerAbort)
       }
     }

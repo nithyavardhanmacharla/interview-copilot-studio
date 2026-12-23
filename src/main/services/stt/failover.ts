@@ -1,4 +1,5 @@
 import type { SpeakerRole, STTProviderId } from '../../../shared/types'
+import { requireLoopback } from '../../../shared/offline'
 import type { LocalDataStore } from '../../ipc/storageHandlers'
 import {
   classifyProviderError,
@@ -122,23 +123,23 @@ function getBatchKey(store: LocalDataStore, provider: BatchSttProviderId): strin
   return getBatchKeyPool(store, provider)[0] ?? ''
 }
 
-async function isLocalWhisperReachable(url: string): Promise<boolean> {
+async function isLocalWhisperReachable(url: string, signal?: AbortSignal): Promise<boolean> {
   try {
     const parsed = new URL(url)
     await fetch(parsed.origin, {
       method: 'GET',
-      signal: AbortSignal.timeout(400)
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(400)]) : AbortSignal.timeout(400)
     })
     return true
-  } catch (err) {
-    // Only true network refusal/timeout means unreachable; HTTP 404 from localhost server means server IS listening
-    const msg = formatShortError(err).toLowerCase()
-    return !msg.includes('fetch failed') && !msg.includes('timeout') && !msg.includes('abort')
+  } catch {
+    signal?.throwIfAborted()
+    return false
   }
 }
 
 async function runSingleBatchStt(options: {
   store: LocalDataStore
+  signal?: AbortSignal
   candidate: BatchSttCandidate
   bytes: Uint8Array
   mimeType: string
@@ -148,6 +149,7 @@ async function runSingleBatchStt(options: {
   const settings = store.getSettings()
   const common = {
     audioBytes: bytes,
+    signal: options.signal,
     mimeType,
     language: settings.stt.language,
     model: candidate.model,
@@ -173,6 +175,7 @@ async function runSingleBatchStt(options: {
     case 'local-whisper':
       return localWhisperProvider.transcribe({
         ...common,
+        offline: settings.llm.offline,
         apiKey: candidate.apiKey || store.getApiKey('customStt') || undefined,
         endpointUrl: settings.stt.localWhisperUrl
       })
@@ -183,11 +186,15 @@ function getBatchCacheKey(c: BatchSttCandidate): string {
   return `batch:${c.provider}:k${c.keyIndex ?? 0}:${c.model}`
 }
 
-async function buildBatchCandidates(
+function buildBatchCandidates(
   store: LocalDataStore,
   requestedProvider: STTProviderId
-): Promise<{ primary: BatchSttCandidate | null; ordered: BatchSttCandidate[] }> {
+): { primary: BatchSttCandidate | null; ordered: BatchSttCandidate[] } {
   const settings = store.getSettings()
+  if (settings.llm.offline) {
+    requireLoopback(settings.stt.localWhisperUrl, 'Whisper')
+    requestedProvider = 'local-whisper'
+  }
   const primaryProvider: BatchSttProviderId = isBatchProvider(requestedProvider)
     ? requestedProvider
     : 'groq-whisper'
@@ -240,7 +247,7 @@ async function buildBatchCandidates(
     }
   }
 
-  if (!settings.stt.autoFallback) {
+  if (!settings.stt.autoFallback || settings.llm.offline) {
     return {
       primary: isBatchProvider(requestedProvider) ? primary : null,
       ordered:
@@ -266,10 +273,7 @@ async function buildBatchCandidates(
     }
   }
 
-  if (
-    primaryProvider !== 'local-whisper' &&
-    (await isLocalWhisperReachable(settings.stt.localWhisperUrl))
-  ) {
+  if (primaryProvider !== 'local-whisper') {
     pushAllKeys('local-whisper', settings.stt.localWhisperModel)
   }
 
@@ -288,16 +292,30 @@ async function buildBatchCandidates(
 
 export async function transcribeWithFailover(options: {
   store: LocalDataStore
+  signal?: AbortSignal
+  preview?: boolean
   requestedProvider: STTProviderId
   bytes: Uint8Array
   mimeType: string
   speaker: SpeakerRole
 }): Promise<BatchSttFailoverResult> {
   const settings = options.store.getSettings()
-  const { primary, ordered } = await buildBatchCandidates(
+  const offline = settings.llm.offline
+  options.signal?.throwIfAborted()
+  const { primary, ordered } = buildBatchCandidates(
     options.store,
     options.requestedProvider
   )
+
+  // A pause might be mid-sentence. Never fan an unconfirmed clip out to
+  // fallback providers or try additional models or keys.
+  if (options.preview) {
+    const first = ordered[0]
+    if (offline || first?.provider !== 'groq-whisper' || first.model !== primary?.model || !first.apiKey) {
+      throw new Error('No active Groq Whisper candidate for early transcription.')
+    }
+    ordered.length = 1
+  }
 
   if (ordered.length === 0) {
     throw new Error('No batch STT provider or API key is configured.')
@@ -306,21 +324,38 @@ export async function transcribeWithFailover(options: {
   const failedAuthScopes = new Set<string>()
   const failures: string[] = []
   let firstFailureReason = ''
+  let localReachable: boolean | undefined
 
   for (let i = 0; i < ordered.length; i++) {
     const candidate = ordered[i]
     const authScope = `${candidate.provider}:k${candidate.keyIndex ?? 0}`
     if (failedAuthScopes.has(authScope)) continue
 
+    options.signal?.throwIfAborted()
+    if (offline !== options.store.getSettings().llm.offline) {
+      throw new Error('Speech mode changed. Retry in the selected mode.')
+    }
+    // Defer the local server probe until a local fallback is actually needed.
+    if (candidate.provider === 'local-whisper' && primary?.provider !== 'local-whisper') {
+      localReachable ??= await isLocalWhisperReachable(settings.stt.localWhisperUrl, options.signal)
+      if (!localReachable) continue
+      options.signal?.throwIfAborted()
+      if (offline !== options.store.getSettings().llm.offline) {
+        throw new Error('Speech mode changed. Retry in the selected mode.')
+      }
+    }
+
     const cacheKey = getBatchCacheKey(candidate)
     try {
       const text = await runSingleBatchStt({
         store: options.store,
+        signal: options.signal,
         candidate,
         bytes: options.bytes,
         mimeType: options.mimeType,
         speaker: options.speaker
       })
+      options.signal?.throwIfAborted()
       sttCooldowns.markSuccess(cacheKey)
 
       const primaryId = primary ? `${primary.provider}/${primary.model}` : ''
@@ -350,6 +385,9 @@ export async function transcribeWithFailover(options: {
           : {})
       }
     } catch (err) {
+      options.signal?.throwIfAborted()
+      // Only a confirmed clip may put a key or model in cooldown.
+      if (options.preview) throw err
       const kind = classifyProviderError(err)
       const shortErr = formatShortError(err)
       if (!firstFailureReason) {
@@ -378,12 +416,13 @@ export async function transcribeWithFailover(options: {
   throw new Error(
     failures.length > 1
       ? `All fallback STT models failed (${failures.slice(0, 3).join(' | ')})`
-      : failures[0] || 'Speech-to-Text failed.'
+      : failures[0] || 'No batch STT key is configured and local Whisper is unavailable.'
   )
 }
 
 export function buildLiveSttCandidates(store: LocalDataStore): LiveSttCandidate[] {
   const settings = store.getSettings()
+  if (settings.llm.offline) return []
   const primaryProvider: LiveSttProviderId =
     settings.stt.provider === 'deepgram' ? 'deepgram' : 'gemini-live-transcribe'
   const primaryModel =
@@ -449,7 +488,7 @@ export async function findHealthyBatchFallbackProvider(
   store: LocalDataStore
 ): Promise<BatchSttProviderId | null> {
   const settings = store.getSettings()
-  if (!settings.stt.autoFallback) return null
+  if (settings.llm.offline || !settings.stt.autoFallback) return null
   for (const provider of CROSS_BATCH_PROVIDER_ORDER) {
     if (getBatchKey(store, provider)) {
       return provider

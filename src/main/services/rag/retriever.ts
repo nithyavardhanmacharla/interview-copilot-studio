@@ -1,4 +1,5 @@
 import type { RagRetrievedChunk } from '../../../shared/types'
+import { isCloudModel, requireLoopback } from '../../../shared/offline'
 import { buildTermFrequency, tokenizeText, type StoredChunk } from './chunker'
 
 const INTERVIEW_SYNONYMS: Record<string, string[]> = {
@@ -43,7 +44,7 @@ function expandQueryTokens(tokens: string[]): {
   expandedWeights: Record<string, number>
   bigrams: string[]
 } {
-  const expandedWeights: Record<string, number> = {}
+  const expandedWeights: Record<string, number> = Object.create(null)
   const addWeight = (term: string, weight: number): void => {
     if (!term || term.length < 2) return
     expandedWeights[term] = Math.max(expandedWeights[term] || 0, weight)
@@ -56,7 +57,7 @@ function expandQueryTokens(tokens: string[]): {
       addWeight(stemmed, 0.85)
     }
     const synonyms = INTERVIEW_SYNONYMS[tok] ?? INTERVIEW_SYNONYMS[stemmed]
-    if (synonyms) {
+    if (Array.isArray(synonyms)) {
       for (const syn of synonyms) {
         addWeight(syn, 0.6)
       }
@@ -88,15 +89,25 @@ function cosineSimilarity(a: number[], b: number[]): number {
 export async function fetchOllamaEmbedding(
   baseUrl: string,
   model: string,
-  text: string
+  text: string,
+  offline = false,
+  signal?: AbortSignal
 ): Promise<number[] | null> {
   try {
+    if (offline) {
+      requireLoopback(baseUrl, 'Ollama embeddings')
+      if (isCloudModel(model)) return null
+    }
     const cleanBase = baseUrl.replace(/\/+$/, '')
-    const resp = await fetch(`${cleanBase}/api/embed`, {
+    const request = {
       method: 'POST',
+      redirect: offline ? 'error' : 'follow',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, input: text.slice(0, 3000) }),
-      signal: AbortSignal.timeout(1200)
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(1200)]) : AbortSignal.timeout(1200)
+    } as const
+    const resp = await fetch(`${cleanBase}/api/embed`, {
+      ...request,
+      body: JSON.stringify({ model, input: text.slice(0, 3000) })
     })
     if (resp.ok) {
       const data = (await resp.json()) as { embeddings?: number[][] }
@@ -110,17 +121,75 @@ export async function fetchOllamaEmbedding(
     }
     // Fallback for older Ollama /api/embeddings endpoint
     const legacyResp = await fetch(`${cleanBase}/api/embeddings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, prompt: text.slice(0, 3000) }),
-      signal: AbortSignal.timeout(1200)
+      ...request,
+      body: JSON.stringify({ model, prompt: text.slice(0, 3000) })
     })
     if (!legacyResp.ok) return null
     const legacyData = (await legacyResp.json()) as { embedding?: number[] }
     return Array.isArray(legacyData.embedding) ? legacyData.embedding : null
   } catch {
+    signal?.throwIfAborted()
     return null
   }
+}
+
+interface Posting {
+  index: number
+  bm25: number
+  tfidf: number
+}
+
+// The store replaces the array on import, delete and wipe. A weak key lets
+// obsolete indexes and their contents be collected with the replaced corpus.
+const corpusIndexes = new WeakMap<StoredChunk[], ReturnType<typeof buildIndex>>()
+
+function buildIndex(chunks: StoredChunk[]) {
+  const N = chunks.length
+  const avgLen = chunks.reduce((sum, c) => sum + Math.max(c.length, 1), 0) / N
+  const df: Record<string, number> = Object.create(null)
+  for (const chunk of chunks) {
+    for (const term of Object.keys(chunk.terms)) {
+      df[term] = (df[term] || 0) + 1
+    }
+  }
+
+  const postings = new Map<string, Posting[]>()
+  const k1 = 1.5
+  const b = 0.75
+  const documents = chunks.map((chunk, index) => {
+    const lengthPenalty = k1 * (1 - b + b * (Math.max(chunk.length, 1) / avgLen))
+    function addPosting(term: string, tf: number, tfidf: number): void {
+      const freq = df[term] || 0
+      const idf = Math.log((N - freq + 0.5) / (freq + 0.5) + 1)
+      let list = postings.get(term)
+      if (!list) {
+        list = []
+        postings.set(term, list)
+      }
+      list.push({
+        index,
+        bm25: idf * ((tf * (k1 + 1)) / (tf + lengthPenalty)),
+        tfidf
+      })
+    }
+
+    const stems: Record<string, number> = Object.create(null)
+    let norm = 0
+    for (const [term, count] of Object.entries(chunk.terms)) {
+      const idf = Math.log((N + 1) / (df[term] + 1)) + 1
+      const weight = (1 + Math.log(count)) * idf
+      norm += weight * weight
+      addPosting(term, count, weight)
+      // Exact matches take precedence over stemmed matches.
+      const stem = stemToken(term)
+      if (stem !== term && !Object.hasOwn(chunk.terms, stem)) {
+        stems[stem] = (stems[stem] || 0) + count
+      }
+    }
+    for (const [stem, count] of Object.entries(stems)) addPosting(stem, count, 0)
+    return { norm: Math.sqrt(norm), lowerText: chunk.text.toLowerCase() }
+  })
+  return { df, postings, documents, hasVectors: chunks.some((c) => c.embedding?.length) }
 }
 
 /**
@@ -131,25 +200,19 @@ export async function retrieveTopChunks(
   query: string,
   chunks: StoredChunk[],
   topK = 5,
-  ollamaOptions?: { enabled: boolean; baseUrl: string; model: string }
+  ollamaOptions?: { enabled: boolean; baseUrl: string; model: string; offline?: boolean; signal?: AbortSignal }
 ): Promise<RagRetrievedChunk[]> {
   if (chunks.length === 0) return []
 
   const queryTokens = tokenizeText(query)
   const { expandedWeights, bigrams } = expandQueryTokens(queryTokens)
   const N = chunks.length
-  const avgLen =
-    chunks.reduce((acc, c) => acc + Math.max(c.length, 1), 0) / Math.max(N, 1)
-
-  const df: Record<string, number> = {}
-  for (const chunk of chunks) {
-    for (const term of Object.keys(chunk.terms)) {
-      df[term] = (df[term] || 0) + 1
-    }
-  }
+  const corpus = corpusIndexes.get(chunks) ?? buildIndex(chunks)
+  corpusIndexes.set(chunks, corpus)
+  const { df, postings, documents, hasVectors } = corpus
 
   const qTf = buildTermFrequency(queryTokens)
-  const qVec: Record<string, number> = {}
+  const qVec: Record<string, number> = Object.create(null)
   let qNorm = 0
   for (const [term, count] of Object.entries(qTf)) {
     const idf = Math.log((N + 1) / ((df[term] || 0) + 1)) + 1
@@ -167,62 +230,37 @@ export async function retrieveTopChunks(
   }
   qNorm = Math.sqrt(qNorm) || 1
 
-  let queryEmbedding: number[] | null = null
-  if (ollamaOptions?.enabled && query.trim()) {
-    queryEmbedding = await fetchOllamaEmbedding(
-      ollamaOptions.baseUrl,
-      ollamaOptions.model,
-      query
-    )
+  const embedding = ollamaOptions?.enabled && hasVectors && query.trim()
+    ? fetchOllamaEmbedding(ollamaOptions.baseUrl, ollamaOptions.model, query,
+        ollamaOptions.offline, ollamaOptions.signal)
+    : null
+
+  const bm25Scores = new Float64Array(N)
+  const dots = new Float64Array(N)
+  for (const [term, weight] of Object.entries(expandedWeights)) {
+    for (const posting of postings.get(term) ?? []) {
+      bm25Scores[posting.index] += posting.bm25 * weight
+      dots[posting.index] += posting.tfidf * qVec[term]
+    }
   }
 
-  const k1 = 1.5
-  const b = 0.75
+  const queryEmbedding = await embedding
+  const phrases = bigrams.slice(0, 12)
+  const scored = chunks.map((chunk, index) => {
+    const { norm, lowerText } = documents[index]
+    const bm25 = bm25Scores[index]
+    const tfidfCos = norm > 0 ? dots[index] / (norm * qNorm) : 0
 
-  const scored = chunks.map((chunk) => {
-    // 1) Weighted BM25 score across exact + stemmed/synonym terms
-    let bm25 = 0
-    const docLen = Math.max(chunk.length, 1)
-    const stemmedTermCounts: Record<string, number> = {}
-    for (const [docTerm, count] of Object.entries(chunk.terms)) {
-      const s = stemToken(docTerm)
-      stemmedTermCounts[s] = (stemmedTermCounts[s] || 0) + count
-    }
-
-    for (const [qTerm, relWeight] of Object.entries(expandedWeights)) {
-      const tf = chunk.terms[qTerm] || stemmedTermCounts[qTerm] || 0
-      if (tf === 0) continue
-      const docFreq = df[qTerm] || 0
-      const idf = Math.log((N - docFreq + 0.5) / (docFreq + 0.5) + 1)
-      const numerator = tf * (k1 + 1)
-      const denominator = tf + k1 * (1 - b + b * (docLen / avgLen))
-      bm25 += idf * (numerator / denominator) * relWeight
-    }
-
-    // 2) TF-IDF Cosine score
-    let dot = 0
-    let dNorm = 0
-    for (const [term, count] of Object.entries(chunk.terms)) {
-      const idf = Math.log((N + 1) / ((df[term] || 0) + 1)) + 1
-      const w = (1 + Math.log(count)) * idf
-      dNorm += w * w
-      if (qVec[term]) {
-        dot += w * qVec[term]
-      }
-    }
-    const tfidfCos = dNorm > 0 ? dot / (Math.sqrt(dNorm) * qNorm) : 0
-
-    // 3) Phrase / bigram match boost
+    // Phrase / bigram match boost
     let phraseBoost = 0
     if (bigrams.length > 0) {
-      const lowerText = chunk.text.toLowerCase()
-      for (const bg of bigrams.slice(0, 12)) {
+      for (const bg of phrases) {
         if (lowerText.includes(bg)) phraseBoost += 0.35
       }
       phraseBoost = Math.min(phraseBoost, 1.2)
     }
 
-    // 4) Optional semantic vector boost
+    // Optional semantic vector boost
     let vecScore = 0
     if (queryEmbedding && chunk.embedding && chunk.embedding.length > 0) {
       vecScore = Math.max(0, cosineSimilarity(queryEmbedding, chunk.embedding))

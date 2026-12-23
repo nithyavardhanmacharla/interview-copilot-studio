@@ -9,6 +9,9 @@ import type {
   StealthStatus
 } from '../../shared/types'
 import type { LanCompanionServer } from '../services/companion/lanServer'
+import { createGroqWarmer } from '../services/groqConnection'
+import { clearGeminiClients } from '../services/llm/gemini'
+import { clearGeminiTranscriptionClients } from '../services/stt/geminiTranscribe'
 import type { GlobalShortcutManager } from '../shortcuts'
 import { registerAppHandlers } from './appHandlers'
 import {
@@ -52,10 +55,6 @@ export function registerAllHandlers(options: {
 }): { liveStt: LiveSttController } {
   const { store, lanServer, controller } = options
 
-  registerStorageHandlers(store, (nextSettings) => {
-    controller.onSettingsUpdated(nextSettings)
-  })
-
   registerAudioAndScreenHandlers({
     getMainWindow: controller.getMainWindow,
     getSettings: () => store.getSettings(),
@@ -63,9 +62,39 @@ export function registerAllHandlers(options: {
   })
 
   const liveStt = registerSttHandlers(store, controller.getMainWindow)
-  registerRagHandlers(store, controller.getMainWindow)
-  registerLlmHandlers(store, controller.getMainWindow, lanServer)
-  registerCodeHandlers()
+  const groq = createGroqWarmer(store)
+  ipcMain.on('groq:warm-connection', (event, listening: boolean) => {
+    if (event.sender !== controller.getMainWindow()?.webContents) return
+    if (listening === true) void groq.warm()
+    else groq.cancel()
+  })
+  const cancelImports = registerRagHandlers(store, controller.getMainWindow)
+  const cancelLlm = registerLlmHandlers(store, controller.getMainWindow, lanServer)
+  const cancelCode = registerCodeHandlers()
+  let incognito = store.getSettings().overlay.incognitoMode
+  let offline = Boolean(store.getSettings().llm.offline)
+  const cancelPrivateWork = (): void => {
+    groq.cancel()
+    cancelLlm()
+    cancelImports()
+    cancelCode()
+    liveStt.stopAll()
+    clearGeminiClients()
+    clearGeminiTranscriptionClients()
+    controller.cancelSnip()
+    lanServer.broadcastSnapshot({
+      mode: 'technical', transcript: [], question: '', answerMarkdown: '', isStreaming: false
+    })
+  }
+  registerStorageHandlers(store, (next) => {
+    if (next.stt.provider !== 'groq-whisper' || next.audio.earlyTranscription === false) groq.cancel()
+    if (incognito !== next.overlay.incognitoMode || offline !== Boolean(next.llm.offline)) {
+      cancelPrivateWork()
+    }
+    incognito = next.overlay.incognitoMode
+    offline = Boolean(next.llm.offline)
+    controller.onSettingsUpdated(next)
+  }, cancelPrivateWork)
   registerAppHandlers(store)
 
   // Snipper coordination

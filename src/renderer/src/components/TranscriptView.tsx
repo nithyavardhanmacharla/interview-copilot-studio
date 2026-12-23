@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { getAudioCaptureMode, STT_PROVIDERS } from '../../../shared/constants'
 import type { ApiKeysPayload, STTProviderId } from '../../../shared/types'
+import { AudioMeters } from './AudioMeters'
 import { useAppStore } from '../store/useAppStore'
 import { AudioModeSelector } from './AudioModeSelector'
 
@@ -29,17 +30,12 @@ const REQUIRED_KEY_BY_STT: Partial<Record<STTProviderId, keyof ApiKeysPayload>> 
   'gemini-live-transcribe': 'gemini'
 }
 
-function dbToPercent(db: number): number {
-  return Math.max(0, Math.min(100, Math.round(((db + 60) / 60) * 100)))
-}
-
 export const TranscriptView: React.FC<TranscriptViewProps> = ({
   onToggleListening
 }) => {
   const settings = useAppStore((s) => s.settings)
   const keyStatuses = useAppStore((s) => s.keyStatuses)
   const isListening = useAppStore((s) => s.isListening)
-  const audioLevels = useAppStore((s) => s.audioLevels)
   const statusNotice = useAppStore((s) => s.statusNotice)
   const telemetry = useAppStore((s) => s.telemetry)
   const runtimeSttProvider = useAppStore((s) => s.runtimeSttProvider)
@@ -188,49 +184,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <Volume2 className="h-3 w-3 text-sky-400" />
-            <span className="text-slate-400">Sys:</span>
-            {settings.audio.captureSystemAudio ? (
-              <>
-                <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className={`h-full transition-all duration-75 ${
-                      audioLevels.interviewerSpeaking ? 'bg-sky-400' : 'bg-sky-600/60'
-                    }`}
-                    style={{ width: `${dbToPercent(audioLevels.interviewerDb)}%` }}
-                  />
-                </div>
-                <span className="w-9 font-mono text-slate-400">
-                  {audioLevels.interviewerDb}dB
-                </span>
-              </>
-            ) : (
-              <span className="text-slate-500">Off</span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <Mic className="h-3 w-3 text-emerald-400" />
-            <span className="text-slate-400">Mic:</span>
-            {settings.audio.captureMicrophone ? (
-              <>
-                <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className={`h-full transition-all duration-75 ${
-                      audioLevels.userSpeaking ? 'bg-emerald-400' : 'bg-emerald-600/60'
-                    }`}
-                    style={{ width: `${dbToPercent(audioLevels.userDb)}%` }}
-                  />
-                </div>
-                <span className="w-9 font-mono text-slate-400">
-                  {audioLevels.userDb}dB
-                </span>
-              </>
-            ) : (
-              <span className="text-slate-500">Off</span>
-            )}
-          </div>
+          <AudioMeters variant="transcript" />
 
           <span className="hidden font-mono text-slate-500 sm:inline">
             VAD: {settings.audio.vadThresholdDb}dB

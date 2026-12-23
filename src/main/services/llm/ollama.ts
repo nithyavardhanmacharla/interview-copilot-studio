@@ -1,12 +1,16 @@
+import { isCloudModel, requireLoopback } from '../../../shared/offline'
 import type { LLMProvider, LLMStreamParams } from './types'
 
 export async function fetchOllamaTags(
   baseUrl = 'http://localhost:11434',
-  timeoutMs = 4000
+  timeoutMs = 4000,
+  offline = false
 ): Promise<string[]> {
+  if (offline) requireLoopback(baseUrl, 'Ollama')
   const cleanBase = baseUrl.replace(/\/+$/, '')
   const resp = await fetch(`${cleanBase}/api/tags`, {
     method: 'GET',
+    redirect: offline ? 'error' : 'follow',
     signal: AbortSignal.timeout(timeoutMs)
   })
   if (!resp.ok) {
@@ -15,13 +19,19 @@ export async function fetchOllamaTags(
   const data = (await resp.json()) as { models?: Array<{ name?: string }> }
   return (data.models ?? [])
     .map((m) => m.name)
-    .filter((name): name is string => typeof name === 'string' && name.length > 0)
+    .filter((name): name is string =>
+      typeof name === 'string' && name.length > 0 && !(offline && isCloudModel(name))
+    )
 }
 
 export const ollamaProvider: LLMProvider = {
   id: 'ollama',
   async streamChat(params: LLMStreamParams): Promise<void> {
     const cleanBase = (params.baseUrl || 'http://localhost:11434').replace(/\/+$/, '')
+    if (params.offline) {
+      requireLoopback(cleanBase, 'Ollama')
+      if (isCloudModel(params.model)) throw new Error('Choose a local Ollama model in Offline mode.')
+    }
 
     const messages: Array<Record<string, unknown>> = [
       { role: 'system', content: params.systemPrompt }
@@ -40,6 +50,7 @@ export const ollamaProvider: LLMProvider = {
 
     const response = await fetch(`${cleanBase}/api/chat`, {
       method: 'POST',
+      redirect: params.offline ? 'error' : 'follow',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: params.model,

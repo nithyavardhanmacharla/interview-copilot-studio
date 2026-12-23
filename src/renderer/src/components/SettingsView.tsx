@@ -28,6 +28,10 @@ import {
   CUSTOM_API_PRESETS,
   type CustomApiPreset,
   DEFAULT_HOTKEYS,
+  DEFAULT_SETTINGS,
+  GROQ_MODEL_LABELS,
+  GROQ_VISION_MODEL,
+  GROQ_WHISPER_MODEL,
   HOTKEY_LABELS,
   LLM_PROVIDERS,
   SAMPLE_TEST_QUESTIONS,
@@ -49,6 +53,9 @@ import type {
   STTProviderId,
   UpdateCheckResult
 } from '../../../shared/types'
+import { AudioMeters } from './AudioMeters'
+import { MicCheck } from './MicCheck'
+import { SpeedProfiles } from './SpeedProfiles'
 import { useAppStore } from '../store/useAppStore'
 import { AudioModeSelector } from './AudioModeSelector'
 import { PersonaConfigCard } from './PersonaConfigCard'
@@ -214,6 +221,17 @@ const KeyPoolControls: React.FC<{
   </div>
 )
 
+const EMPTY_CUSTOM_DRAFT: CustomApiProfile = {
+  id: '',
+  name: '',
+  protocol: 'openai-chat',
+  baseUrl: '',
+  model: '',
+  supportsVision: true,
+  needsKey: true,
+  headersJson: ''
+}
+
 export const SettingsView: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
   const keyStatuses = useAppStore((s) => s.keyStatuses)
@@ -221,7 +239,6 @@ export const SettingsView: React.FC = () => {
   const stealthStatus = useAppStore((s) => s.stealthStatus)
   const companionStatus = useAppStore((s) => s.companionStatus)
   const hotkeyStatuses = useAppStore((s) => s.hotkeyStatuses)
-  const audioLevels = useAppStore((s) => s.audioLevels)
 
   const saveSettings = useAppStore((s) => s.saveSettings)
   const saveApiKey = useAppStore((s) => s.saveApiKey)
@@ -238,6 +255,8 @@ export const SettingsView: React.FC = () => {
   const setMode = useAppStore((s) => s.setMode)
   const setStatusNotice = useAppStore((s) => s.setStatusNotice)
   const wipeAllLocalData = useAppStore((s) => s.wipeAllLocalData)
+  const statusNotice = useAppStore((s) => s.statusNotice)
+  const transitioning = useAppStore((s) => s.sessionTransitioning)
 
   const [subTab, setSubTab] = useState<SettingsSectionTab>('ai')
   const [keyInputs, setKeyInputs] = useState<Partial<Record<keyof ApiKeysPayload, string>>>({})
@@ -255,22 +274,33 @@ export const SettingsView: React.FC = () => {
   const [rebindingAction, setRebindingAction] = useState<HotkeyAction | null>(null)
   const [showCustomEditor, setShowCustomEditor] = useState(false)
   const [editingCustomId, setEditingCustomId] = useState<string | null>(null)
-  const [customDraft, setCustomDraft] = useState<CustomApiProfile>({
-    id: '',
-    name: '',
-    protocol: 'openai-chat',
-    baseUrl: '',
-    model: '',
-    supportsVision: true,
-    needsKey: true,
-    headersJson: ''
-  })
+  const [customDraft, setCustomDraft] = useState(EMPTY_CUSTOM_DRAFT)
   const [customDraftKey, setCustomDraftKey] = useState('')
   const [showCustomHeaders, setShowCustomHeaders] = useState(false)
   const [customTestResult, setCustomTestResult] = useState<CustomApiTestResult | null>(null)
   const [testingCustomId, setTestingCustomId] = useState<string | null>(null)
   const [customRowKeyInputs, setCustomRowKeyInputs] = useState<Record<string, string>>({})
   const [customSttKeyInput, setCustomSttKeyInput] = useState('')
+
+  const handleWipe = async (includeKeys: boolean): Promise<void> => {
+    setConfirmWipe(false)
+    if (!(await wipeAllLocalData(includeKeys))) return
+    setSimLine('')
+    setCaptureProof(null)
+    if (!includeKeys) return
+    // A hidden editor can still hold a copy of saved authentication headers.
+    setShowCustomEditor(false)
+    setShowCustomHeaders(false)
+    setEditingCustomId(null)
+    setCustomDraft(EMPTY_CUSTOM_DRAFT)
+    setCustomDraftKey('')
+    setCustomRowKeyInputs({})
+    setCustomSttKeyInput('')
+    setKeyInputs({})
+    setCustomTestResult(null)
+    setTestingCustomId(null)
+    setOfflineStatus(null)
+  }
 
   useEffect(() => {
     void refreshStealthStatus()
@@ -305,16 +335,19 @@ export const SettingsView: React.FC = () => {
     setOllamaStatus('Connecting...')
     try {
       const tags = await window.copilotApi.getOllamaTags(settings.llm.ollamaBaseUrl)
+      const current = useAppStore.getState().settings
+      if (current.llm.ollamaBaseUrl !== settings.llm.ollamaBaseUrl ||
+          current.llm.offline !== settings.llm.offline || current.llm.provider !== 'ollama') return
       setOllamaModels(tags)
       setOllamaStatus(
         tags.length > 0 ? `Found ${tags.length} local model(s)` : 'Connected (0 models pulled)'
       )
-      if (tags.length > 0 && !tags.includes(settings.llm.models.ollama)) {
+      if (tags.length > 0 && !tags.includes(current.llm.models.ollama)) {
         await saveSettings({
-          ...settings,
+          ...current,
           llm: {
-            ...settings.llm,
-            models: { ...settings.llm.models, ollama: tags[0] }
+            ...current.llm,
+            models: { ...current.llm.models, ollama: tags[0] }
           }
         })
       }
@@ -366,6 +399,8 @@ export const SettingsView: React.FC = () => {
   }
 
   const handleSaveCustomApi = async (activate = true): Promise<void> => {
+    const { sessionEpoch, sessionTransitioning } = useAppStore.getState()
+    if (sessionTransitioning) return
     const cleanName = customDraft.name.trim() || 'Custom API'
     const cleanUrl = customDraft.baseUrl.trim()
     const cleanModel = customDraft.model.trim()
@@ -394,6 +429,7 @@ export const SettingsView: React.FC = () => {
 
     if (customDraftKey.trim()) {
       await addCustomApiKey(profile.id, customDraftKey.trim())
+      if (useAppStore.getState().sessionEpoch !== sessionEpoch) return
     }
 
     await saveSettings({
@@ -406,6 +442,7 @@ export const SettingsView: React.FC = () => {
       }
     })
 
+    if (useAppStore.getState().sessionEpoch !== sessionEpoch) return
     setShowCustomEditor(false)
     setCustomDraftKey('')
     setCustomTestResult(null)
@@ -436,11 +473,12 @@ export const SettingsView: React.FC = () => {
     profile: CustomApiProfile,
     keyOverride?: string
   ): Promise<void> => {
+    const { sessionEpoch } = useAppStore.getState()
     setTestingCustomId(profile.id || 'draft')
     setCustomTestResult(null)
     try {
       const res = await window.copilotApi.testCustomApi(profile, keyOverride)
-      setCustomTestResult(res)
+      if (useAppStore.getState().sessionEpoch === sessionEpoch) setCustomTestResult(res)
     } finally {
       setTestingCustomId(null)
     }
@@ -477,7 +515,7 @@ export const SettingsView: React.FC = () => {
   const handleResetHotkeys = async (): Promise<void> => {
     const statuses = await window.copilotApi.updateHotkeys(DEFAULT_HOTKEYS)
     setHotkeyStatuses(statuses)
-    await saveSettings({ ...settings, hotkeys: { ...DEFAULT_HOTKEYS } })
+    await saveSettings({ ...useAppStore.getState().settings, hotkeys: { ...DEFAULT_HOTKEYS } })
   }
 
   const FlagBadge: React.FC<{ ok: boolean; label: string; detail: string }> = ({
@@ -514,6 +552,12 @@ export const SettingsView: React.FC = () => {
   return (
     <div className="flex h-full flex-col overflow-hidden text-xs">
       {/* Sub-Navigation Strip */}
+      {statusNotice && (
+        <div role="status" className={`px-3 py-1 text-[11px] ${statusNotice.type === 'error' ? 'text-rose-300' : 'text-sky-200'}`}>
+          {statusNotice.text}
+        </div>
+      )}
+      {transitioning && <div role="status" className="px-3 text-[11px] text-slate-300">Switching sessions…</div>}
       <div className="flex items-center gap-1 overflow-x-auto border-b border-white/10 bg-slate-900/60 px-3 py-2">
         {SUB_TABS.map((t) => {
           const active = subTab === t.id
@@ -535,7 +579,7 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Scrollable Active Settings Body */}
-      <div className="flex-1 space-y-3.5 overflow-y-auto px-3.5 py-3">
+      <div inert={transitioning} className="flex-1 space-y-3.5 overflow-y-auto px-3.5 py-3">
         {/* TAB 1: AI & KEYS */}
         {subTab === 'ai' && (
           <>
@@ -552,152 +596,18 @@ export const SettingsView: React.FC = () => {
                 >
                   {encryptionAvailable
                     ? 'OS Encrypted Keys'
-                    : 'Local Fallback Storage'}
+                    : 'Memory only · vault unavailable'}
                 </span>
               </div>
 
-              {/* Speed Profile Cards */}
-              <div className="mb-3 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
-                <button
-                  onClick={() => {
-                    const hasGroq = keyStatuses.find((k) => k.provider === 'groq')?.configured ?? false
-                    if (!hasGroq) {
-                      setStatusNotice({
-                        type: 'info',
-                        text: 'Add your Groq API Key below for ~0.4s Instant answers & ~0.3s voice capture.'
-                      })
-                    }
-                    void saveSettings({
-                      ...settings,
-                      audio: {
-                        ...settings.audio,
-                        vadThresholdDb: -54,
-                        silenceDurationMs: 450,
-                        minSpeechDurationMs: 150,
-                        maxChunkDurationMs: 3500,
-                        autoQuestionLlmCheck: false
-                      },
-                      stt: {
-                        ...settings.stt,
-                        provider: 'groq-whisper'
-                      },
-                      llm: {
-                        ...settings.llm,
-                        provider: 'groq',
-                        models: { ...settings.llm.models, groq: 'llama-3.3-70b-versatile' }
-                      }
-                    })
-                  }}
-                  className={`rounded-lg border px-2 py-2 text-left transition ${
-                    settings.llm.provider === 'groq' && settings.stt.provider === 'groq-whisper'
-                      ? 'border-amber-400/60 bg-amber-500/20 text-amber-100'
-                      : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-semibold">⚡ Instant</div>
-                  <div className="text-[9.5px] text-slate-400">Groq (~0.4s AI+STT)</div>
-                </button>
-
-                <button
-                  onClick={() =>
-                    void saveSettings({
-                      ...settings,
-                      audio: { ...settings.audio, silenceDurationMs: 850 },
-                      llm: {
-                        ...settings.llm,
-                        provider: 'gemini',
-                        models: { ...settings.llm.models, gemini: 'gemini-3.5-flash-lite' },
-                        geminiThinkingLevel: 'minimal',
-                        maxTokens: 1100
-                      }
-                    })
-                  }
-                  className={`rounded-lg border px-2 py-2 text-left transition ${
-                    settings.llm.provider === 'gemini' &&
-                    settings.llm.models.gemini === 'gemini-3.5-flash-lite'
-                      ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
-                      : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-semibold">⚡ Turbo</div>
-                  <div className="text-[9.5px] text-slate-400">Fastest instant replies</div>
-                </button>
-
-                <button
-                  onClick={() =>
-                    void saveSettings({
-                      ...settings,
-                      audio: { ...settings.audio, silenceDurationMs: 950 },
-                      llm: {
-                        ...settings.llm,
-                        provider: 'gemini',
-                        models: { ...settings.llm.models, gemini: 'gemini-4-hydrogen' },
-                        geminiThinkingLevel: 'low',
-                        maxTokens: 1400
-                      }
-                    })
-                  }
-                  className={`rounded-lg border px-2 py-2 text-left transition ${
-                    settings.llm.provider === 'gemini' &&
-                    settings.llm.models.gemini === 'gemini-4-hydrogen'
-                      ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
-                      : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-semibold">⚖ Balanced</div>
-                  <div className="text-[9.5px] text-slate-400">Gemini 4 Hydrogen</div>
-                </button>
-
-                <button
-                  onClick={() =>
-                    void saveSettings({
-                      ...settings,
-                      llm: {
-                        ...settings.llm,
-                        provider: 'gemini',
-                        models: { ...settings.llm.models, gemini: 'gemini-4-carbon' },
-                        geminiThinkingLevel: 'high',
-                        maxTokens: 2000
-                      }
-                    })
-                  }
-                  className={`rounded-lg border px-2 py-2 text-left transition ${
-                    settings.llm.provider === 'gemini' &&
-                    settings.llm.models.gemini === 'gemini-4-carbon'
-                      ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-100'
-                      : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-semibold">🧠 Deep</div>
-                  <div className="text-[9.5px] text-slate-400">Hard coding / design</div>
-                </button>
-
-                <button
-                  onClick={() =>
-                    void saveSettings({
-                      ...settings,
-                      llm: {
-                        ...settings.llm,
-                        provider: 'ollama'
-                      }
-                    })
-                  }
-                  className={`rounded-lg border px-2 py-2 text-left transition ${
-                    settings.llm.provider === 'ollama'
-                      ? 'border-amber-400/50 bg-amber-500/20 text-amber-100'
-                      : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-semibold">🔒 Offline</div>
-                  <div className="text-[9.5px] text-slate-400">Local Ollama (no key)</div>
-                </button>
-              </div>
+              <SpeedProfiles />
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="mb-1 block text-[10px] text-slate-400">Provider</label>
                   <select
                     value={settings.llm.provider}
+                    disabled={settings.llm.offline}
                     onChange={(e) => {
                       const nextProvider = e.target.value as LLMProviderId
                       void saveSettings({
@@ -780,13 +690,21 @@ export const SettingsView: React.FC = () => {
                       className="w-full rounded border border-white/15 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100"
                     >
                       {modelOptions.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
+                        <option key={m} value={m} title={m}>
+                          {settings.llm.provider === 'groq' ? GROQ_MODEL_LABELS[m] ?? m : m}
                         </option>
                       ))}
                     </select>
                   )}
                 </div>
+
+                {settings.llm.provider === 'groq' && settings.llm.models.groq !== GROQ_VISION_MODEL && (
+                  <p className="col-span-2 text-[11px] text-slate-300">
+                    {settings.llm.autoFallback
+                      ? 'GPT-OSS answers text questions. Screenshots use Qwen on the same Groq account.'
+                      : 'To answer screenshots, select Qwen or turn on automatic fallback.'}
+                  </p>
+                )}
 
                 {settings.llm.provider === 'gemini' && (
                   <div className="col-span-2">
@@ -819,6 +737,7 @@ export const SettingsView: React.FC = () => {
                   <div className="col-span-2 flex items-center gap-1.5">
                     <input
                       type="text"
+                      title="Ollama URLs are saved in plain text. Keep credentials out of the URL."
                       value={settings.llm.ollamaBaseUrl}
                       onChange={(e) =>
                         void saveSettings({
@@ -844,10 +763,12 @@ export const SettingsView: React.FC = () => {
               <label className="mt-2.5 flex items-center justify-between rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5">
                 <div>
                   <div className="text-[11px] font-medium text-slate-200">
-                    Auto-Switch Backup Models if Slow or Rate-Limited
+                    Automatic fallback
                   </div>
                   <div className="text-[9.5px] text-slate-400">
-                    Automatically fails over after ~6.5s wait or API errors so you never get stuck
+                    {settings.llm.offline
+                      ? 'Only other local Ollama models can be tried.'
+                      : 'May send requests to other configured providers if a model stalls or fails.'}
                   </div>
                 </div>
                 <input
@@ -961,7 +882,7 @@ export const SettingsView: React.FC = () => {
                     </div>
                     <div className="sm:col-span-2">
                       <label className="mb-0.5 block text-[10px] text-slate-400">
-                        Base URL or Full Endpoint URL
+                        Endpoint URL (plain text). Put credentials in API Keys or Custom Headers.
                       </label>
                       <input
                         type="text"
@@ -987,7 +908,7 @@ export const SettingsView: React.FC = () => {
                     </div>
                     <div>
                       <label className="mb-0.5 block text-[10px] text-slate-400">
-                        API Key (Encrypted, 1 or multiple){' '}
+                        API keys {encryptionAvailable ? '(encrypted)' : '(memory only)'}{' '}
                         {editingCustomId &&
                           (customKeyStatuses.find((k) => k.id === editingCustomId)?.keyCount ?? 0) > 0 && (
                             <span className="text-emerald-300">
@@ -1124,7 +1045,7 @@ export const SettingsView: React.FC = () => {
                   <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
                     <button
                       type="button"
-                      disabled={testingCustomId !== null}
+                      disabled={settings.llm.offline || testingCustomId !== null}
                       onClick={() => void handleTestCustomApi(customDraft, customDraftKey)}
                       className="rounded bg-white/10 px-2.5 py-1 text-[10.5px] font-medium text-slate-200 hover:bg-white/20 disabled:opacity-45"
                     >
@@ -1142,10 +1063,10 @@ export const SettingsView: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleSaveCustomApi(true)}
+                      onClick={() => void handleSaveCustomApi(!settings.llm.offline)}
                       className="rounded bg-sky-500/30 px-3 py-1 text-[10.5px] font-semibold text-sky-100 hover:bg-sky-500/45"
                     >
-                      Save & Activate
+                      {settings.llm.offline ? 'Save profile' : 'Save & Activate'}
                     </button>
                   </div>
                 </div>
@@ -1210,7 +1131,7 @@ export const SettingsView: React.FC = () => {
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">
-                          {!isActive && (
+                          {!isActive && !settings.llm.offline && (
                             <button
                               type="button"
                               onClick={() =>
@@ -1230,7 +1151,7 @@ export const SettingsView: React.FC = () => {
                           )}
                           <button
                             type="button"
-                            disabled={testingCustomId !== null}
+                            disabled={settings.llm.offline || testingCustomId !== null}
                             onClick={() => void handleTestCustomApi(api)}
                             className="rounded bg-white/10 px-2 py-1 text-[10px] text-slate-200 hover:bg-white/20 disabled:opacity-45"
                           >
@@ -1272,7 +1193,7 @@ export const SettingsView: React.FC = () => {
                                   .customKeyStatuses.find((k) => k.id === api.id)?.keyCount ?? 1
                               setStatusNotice({
                                 type: 'info',
-                                text: `${api.name} key encrypted & saved (${total} total).`
+                                text: `${api.name} key ${encryptionAvailable ? 'encrypted and saved' : 'in memory only'} (${total} total).`
                               })
                             }}
                             onRemoveIndex={async (idx) => {
@@ -1318,7 +1239,7 @@ export const SettingsView: React.FC = () => {
               <div className="mb-2">
                 <h3 className="flex items-center gap-1.5 font-semibold text-slate-100">
                   <KeyRound className="h-4 w-4 text-amber-400" />
-                  Saved API Keys (Multi-Key Rotation &amp; Encrypted)
+                  API Keys · {encryptionAvailable ? 'Encrypted storage' : 'Memory only'}
                 </h3>
                 <p className="mt-0.5 text-[10px] text-slate-400">
                   Add one or multiple keys per provider (paste comma or newline batches). On 429/quota or stalls, keys rotate automatically on your active model first.
@@ -1340,7 +1261,7 @@ export const SettingsView: React.FC = () => {
                             <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300">
                               {st.keyCount > 1
                                 ? `${st.keyCount} keys · ${st.maskedPreview}`
-                                : `Saved ${st.maskedPreview}`}
+                                : `${encryptionAvailable ? 'Saved' : 'In memory'} ${st.maskedPreview}`}
                             </span>
                           ) : (
                             <span className="rounded bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-500">
@@ -1366,7 +1287,7 @@ export const SettingsView: React.FC = () => {
                               .keyStatuses.find((k) => k.provider === field.id)?.keyCount ?? 1
                           setStatusNotice({
                             type: 'info',
-                            text: `${field.label} key encrypted & saved (${total} total).`
+                            text: `${field.label} key ${encryptionAvailable ? 'encrypted and saved' : 'in memory only'} (${total} total).`
                           })
                         }}
                         onRemoveIndex={async (idx) => {
@@ -1456,10 +1377,11 @@ export const SettingsView: React.FC = () => {
                     Check Ollama / Local Whisper
                   </button>
                   <button
+                    disabled={settings.llm.offline}
                     onClick={() =>
                       void window.copilotApi.checkForUpdates().then(setUpdateStatus)
                     }
-                    className="rounded bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-medium text-sky-200 hover:bg-sky-500/35"
+                    className="rounded bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-medium text-sky-200 hover:bg-sky-500/35 disabled:opacity-40"
                   >
                     Check Updates
                   </button>
@@ -1495,7 +1417,7 @@ export const SettingsView: React.FC = () => {
                 </div>
               )}
 
-              {updateStatus && (
+              {!settings.llm.offline && updateStatus && (
                 <div className="rounded-lg border border-white/10 bg-slate-950/60 p-2 text-[10.5px] text-slate-300">
                   {updateStatus.error ? (
                     <span className="text-amber-300">
@@ -1536,22 +1458,23 @@ export const SettingsView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  const hasGroq = keyStatuses.find((k) => k.provider === 'groq')?.configured ?? false
+                  const hasGroq = !settings.llm.offline && keyStatuses.some((k) => k.provider === 'groq' && k.configured)
                   const nextProvider: STTProviderId = hasGroq ? 'groq-whisper' : settings.stt.provider
                   void saveSettings({
                     ...settings,
                     stt: {
                       ...settings.stt,
                       provider: nextProvider,
+                      groqModel: hasGroq ? GROQ_WHISPER_MODEL : settings.stt.groqModel,
                       geminiLiveModel: 'gemini-3.5-transcribe-live',
                       geminiTranscribeModel: 'gemini-3.5-transcribe'
                     },
                     audio: {
                       ...settings.audio,
                       vadThresholdDb: -54,
-                      silenceDurationMs: 450,
+                      silenceDurationMs: DEFAULT_SETTINGS.audio.silenceDurationMs,
                       minSpeechDurationMs: 150,
-                      maxChunkDurationMs: 4500,
+                      maxChunkDurationMs: DEFAULT_SETTINGS.audio.maxChunkDurationMs,
                       autoQuestionLlmCheck: false
                     }
                   })
@@ -1570,43 +1493,12 @@ export const SettingsView: React.FC = () => {
 
             {/* Live Level Readouts */}
             <div className="grid grid-cols-2 gap-2 rounded-lg border border-white/10 bg-slate-950/70 p-2.5">
-              <div className={settings.audio.captureSystemAudio ? '' : 'opacity-45'}>
-                <div className="mb-1 flex justify-between text-[10px] text-sky-300">
-                  <span>System Audio [Interviewer]</span>
-                  <span className="font-mono">
-                    {settings.audio.captureSystemAudio ? `${audioLevels.interviewerDb} dB` : 'Off'}
-                  </span>
-                </div>
-                <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className="h-full bg-sky-400 transition-all duration-75"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, ((audioLevels.interviewerDb + 60) / 60) * 100))}%`
-                    }}
-                  />
-                </div>
-              </div>
-              <div className={settings.audio.captureMicrophone ? '' : 'opacity-45'}>
-                <div className="mb-1 flex justify-between text-[10px] text-emerald-300">
-                  <span>Microphone [You]</span>
-                  <span className="font-mono">
-                    {settings.audio.captureMicrophone ? `${audioLevels.userDb} dB` : 'Off'}
-                  </span>
-                </div>
-                <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className="h-full bg-emerald-400 transition-all duration-75"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, ((audioLevels.userDb + 60) / 60) * 100))}%`
-                    }}
-                  />
-                </div>
-              </div>
+              <AudioMeters variant="settings" />
             </div>
 
             <div>
               <label className="mb-1 block text-[10px] font-medium text-slate-300">
-                What Should AudioDisplayHost Listen To?
+                Audio sources
               </label>
               <AudioModeSelector />
             </div>
@@ -1631,12 +1523,14 @@ export const SettingsView: React.FC = () => {
                     </option>
                   ))}
                 </select>
+                <MicCheck />
               </div>
 
               <div className="col-span-2">
                 <label className="mb-1 block text-[10px] text-slate-400">Speech-to-Text Engine</label>
                 <select
                   value={settings.stt.provider}
+                  disabled={settings.llm.offline}
                   onChange={(e) =>
                     void saveSettings({
                       ...settings,
@@ -1652,7 +1546,8 @@ export const SettingsView: React.FC = () => {
                   ))}
                 </select>
                 <p className="mt-1 text-[10px] text-slate-400">
-                  {STT_PROVIDERS.find((s) => s.id === settings.stt.provider)?.keyHint ??
+                  {settings.llm.offline ? 'Offline mode requires Whisper on this computer. Exit Offline in AI settings to use cloud speech.' :
+                    STT_PROVIDERS.find((s) => s.id === settings.stt.provider)?.keyHint ??
                     STT_PROVIDERS.find((s) => s.id === settings.stt.provider)?.description}
                 </p>
               </div>
@@ -1713,6 +1608,9 @@ export const SettingsView: React.FC = () => {
                 const customSttKey = keyStatuses.find((k) => k.provider === 'customStt')
                 return (
                   <div className="col-span-2 space-y-2">
+                    <p className="text-[10px] text-slate-400">
+                      The Whisper URL is saved in plain text. Use the key field for credentials.
+                    </p>
                     <div className="grid grid-cols-2 gap-2">
                       <input
                         type="text"
@@ -1762,7 +1660,7 @@ export const SettingsView: React.FC = () => {
                             .keyStatuses.find((k) => k.provider === 'customStt')?.keyCount ?? 1
                         setStatusNotice({
                           type: 'info',
-                          text: `Custom Whisper endpoint key saved (${total} total).`
+                          text: `Custom Whisper endpoint key ${encryptionAvailable ? 'saved' : 'in memory only'} (${total} total).`
                         })
                       }}
                       onRemoveIndex={async (idx) => {
@@ -1802,6 +1700,21 @@ export const SettingsView: React.FC = () => {
                   className="accent-sky-400"
                 />
               </label>
+
+              {settings.stt.provider === 'groq-whisper' && settings.audio.autoTriggerAnswer && !settings.llm.offline && (
+                <label className="col-span-2 flex items-center gap-3 rounded-lg border border-teal-300/20 bg-teal-300/5 px-2.5 py-2">
+                  <div className="flex-1">
+                    <div className="text-xs font-medium text-teal-100">Start Groq during pauses</div>
+                    <p className="mt-1 text-[11px] text-slate-300">
+                      Whisper and GPT-OSS can start early. Answers wait for the full pause. Continuing to speak can use extra requests.
+                    </p>
+                  </div>
+                  <input type="checkbox" checked={settings.audio.earlyTranscription !== false}
+                    onChange={e => void saveSettings({
+                      ...settings, audio: { ...settings.audio, earlyTranscription: e.target.checked }
+                    })} className="accent-teal-300" />
+                </label>
+              )}
 
               <label className="flex items-center justify-between rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-2">
                 <div>
@@ -1849,12 +1762,15 @@ export const SettingsView: React.FC = () => {
                     Auto-Switch Speech Engine on Failure
                   </div>
                   <div className="text-[9.5px] text-slate-400">
-                    Automatically rotates to healthy STT backups if the active speech endpoint disconnects
+                    {settings.llm.offline
+                      ? 'Speech fallback is off in Offline mode.'
+                      : 'May send audio to other configured providers if the speech endpoint fails.'}
                   </div>
                 </div>
                 <input
                   type="checkbox"
-                  checked={settings.stt.autoFallback}
+                  disabled={settings.llm.offline}
+                  checked={!settings.llm.offline && settings.stt.autoFallback}
                   onChange={(e) =>
                     void saveSettings({
                       ...settings,
@@ -1931,14 +1847,14 @@ export const SettingsView: React.FC = () => {
               <div>
                 <label className="mb-1 flex justify-between text-[10px] text-slate-400">
                   <span>Max Continuous Chunk (Batch STT)</span>
-                  <span className="font-mono">{((settings.audio.maxChunkDurationMs || 4500) / 1000).toFixed(1)}s</span>
+                  <span className="font-mono">{((settings.audio.maxChunkDurationMs || DEFAULT_SETTINGS.audio.maxChunkDurationMs) / 1000).toFixed(1)}s</span>
                 </label>
                 <input
                   type="range"
                   min={2500}
                   max={10000}
                   step={500}
-                  value={settings.audio.maxChunkDurationMs || 4500}
+                  value={settings.audio.maxChunkDurationMs || DEFAULT_SETTINGS.audio.maxChunkDurationMs}
                   onChange={(e) =>
                     void saveSettings({
                       ...settings,
@@ -2030,7 +1946,7 @@ export const SettingsView: React.FC = () => {
                 <div>
                   <div className="font-medium text-slate-100">Incognito Mode (Don&apos;t Save History)</div>
                   <div className="text-[10px] text-slate-400">
-                    Skips saving transcripts and Q&amp;A sessions to disk (all saved vault data is AES-256 encrypted)
+                    Starts a private session. Leaving Incognito clears it and starts a new session.
                   </div>
                 </div>
                 <input
@@ -2093,7 +2009,7 @@ export const SettingsView: React.FC = () => {
 
             {/* Wipe Local Vault Controls */}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/20 bg-rose-500/5 px-3 py-2 text-[11px]">
-              <span className="text-slate-300">Local Encrypted Vault &amp; History</span>
+              <span className="text-slate-300">Local Vault &amp; History</span>
               {!confirmWipe ? (
                 <button
                   onClick={() => setConfirmWipe(true)}
@@ -2104,22 +2020,16 @@ export const SettingsView: React.FC = () => {
               ) : (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
-                    onClick={() => {
-                      void wipeAllLocalData(false)
-                      setConfirmWipe(false)
-                    }}
+                    onClick={() => void handleWipe(false)}
                     className="rounded bg-rose-500/30 px-2 py-1 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/45"
                   >
                     Clear Sessions &amp; Resume
                   </button>
                   <button
-                    onClick={() => {
-                      void wipeAllLocalData(true)
-                      setConfirmWipe(false)
-                    }}
+                    onClick={() => void handleWipe(true)}
                     className="rounded bg-rose-600/40 px-2 py-1 text-[10px] font-semibold text-white hover:bg-rose-600/60"
                   >
-                    + Also Clear API Keys
+                    + Clear API Keys &amp; Headers
                   </button>
                   <button
                     onClick={() => setConfirmWipe(false)}

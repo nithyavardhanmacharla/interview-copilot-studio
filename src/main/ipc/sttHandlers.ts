@@ -24,6 +24,8 @@ export interface LiveSttController {
 
 interface SpeakerLiveSession {
   generation: number
+  streamId?: string
+  attempt: number
   candidates: LiveSttCandidate[]
   index: number
   activeProvider: LiveSttProviderId
@@ -31,6 +33,21 @@ interface SpeakerLiveSession {
   firstFailureReason: string
   failedAuthScopes: Set<string>
   lastSwitchNoticeSent?: string
+}
+
+// Even if an SDK ignores abort, release the ordered renderer queue on deadline.
+async function untilAborted<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: () => void
+  const abort = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([task, abort])
+  } finally {
+    signal.removeEventListener('abort', onAbort!)
+  }
 }
 
 export function registerSttHandlers(
@@ -45,6 +62,9 @@ export function registerSttHandlers(
   const idleClosedSpeakers = new Set<SpeakerRole>()
   const connectingSpeakers = new Set<SpeakerRole>()
   const lastAudioSentAt = new Map<SpeakerRole, number>()
+  const batchControllers = new Map<SpeakerRole, AbortController>()
+  const previews = new Map<string, AbortController>()
+  ipcMain.on('stt:cancel-preview', (_ev, id: string) => previews.get(id)?.abort())
 
   const emitLiveEvent = (event: LiveTranscriptEvent): void => {
     const win = getMainWindow()
@@ -60,6 +80,12 @@ export function registerSttHandlers(
       const settings = store.getSettings()
       const requestedProvider = req.providerOverride ?? settings.stt.provider
       const bytes = new Uint8Array(req.audioBuffer)
+      const previewId = req.previewId
+      if (previewId && (settings.llm.offline || settings.stt.provider !== 'groq-whisper' ||
+          requestedProvider !== 'groq-whisper' || settings.audio.earlyTranscription === false ||
+          !settings.audio.autoTriggerAnswer || previews.has(previewId) || previews.size >= 4)) {
+        return { text: '', provider: requestedProvider, latencyMs: 0 }
+      }
 
       if (
         requestedProvider === 'web-speech' ||
@@ -73,14 +99,30 @@ export function registerSttHandlers(
         }
       }
 
+      let controller = batchControllers.get(req.speaker)
+      if (!controller) {
+        controller = new AbortController()
+        batchControllers.set(req.speaker, controller)
+      }
+      // Bound the entire chain of retries so a stalled utterance cannot indefinitely
+      // block subsequent results that are waiting for it in capture order.
+      const preview = previewId ? new AbortController() : undefined
+      if (previewId && preview) previews.set(previewId, preview)
+      const signal = AbortSignal.any([
+        controller.signal, AbortSignal.timeout(preview ? 3500 : 30000),
+        ...(preview ? [preview.signal] : [])
+      ])
       try {
-        const result = await transcribeWithFailover({
+        const transcription = transcribeWithFailover({
           store,
+          signal,
+          preview: Boolean(preview),
           requestedProvider,
           bytes,
           mimeType: req.mimeType,
           speaker: req.speaker
         })
+        const result = await untilAborted(transcription, signal)
 
         return {
           text: result.text,
@@ -90,6 +132,9 @@ export function registerSttHandlers(
           fallbackNotice: result.fallbackNotice
         }
       } catch (err) {
+        if (controller.signal.aborted || preview) {
+          return { text: '', latencyMs: Date.now() - started, provider: requestedProvider }
+        }
         const msg = err instanceof Error ? err.message : String(err)
         logMainDiagnostic(`[stt:transcribe:${req.speaker}] error: ${msg}`)
         return {
@@ -98,44 +143,48 @@ export function registerSttHandlers(
           provider: requestedProvider,
           error: msg
         }
+      } finally {
+        if (previewId) previews.delete(previewId)
       }
     }
   )
 
   const stopLiveChannel = (speaker?: SpeakerRole): boolean => {
-    if (speaker) {
-      requestedSpeakers.delete(speaker)
-      idleClosedSpeakers.delete(speaker)
-      connectingSpeakers.delete(speaker)
-      generationBySpeaker.set(speaker, (generationBySpeaker.get(speaker) ?? 0) + 1)
-      liveStates.delete(speaker)
-      deepgram.stopChannel(speaker)
-      geminiLive.stopChannel(speaker)
-    } else {
-      for (const s of ['interviewer', 'user'] as SpeakerRole[]) {
-        requestedSpeakers.delete(s)
-        idleClosedSpeakers.delete(s)
-        connectingSpeakers.delete(s)
-        generationBySpeaker.set(s, (generationBySpeaker.get(s) ?? 0) + 1)
-        liveStates.delete(s)
-      }
-      deepgram.stopAll()
-      geminiLive.stopAll()
+    const targets: SpeakerRole[] = speaker ? [speaker] : ['interviewer', 'user']
+    for (const s of targets) {
+      batchControllers.get(s)?.abort()
+      batchControllers.delete(s)
+      requestedSpeakers.delete(s)
+      idleClosedSpeakers.delete(s)
+      connectingSpeakers.delete(s)
+      lastAudioSentAt.delete(s)
+      generationBySpeaker.set(s, (generationBySpeaker.get(s) ?? 0) + 1)
+      liveStates.delete(s)
+      deepgram.stopChannel(s)
+      geminiLive.stopChannel(s)
     }
     return true
   }
 
+  const isCurrent = (speaker: SpeakerRole, state: SpeakerLiveSession): boolean =>
+    generationBySpeaker.get(speaker) === state.generation &&
+    requestedSpeakers.has(speaker) &&
+    !store.getSettings().llm.offline
+
   const triggerBatchFallback = async (
     speaker: SpeakerRole,
+    state: SpeakerLiveSession,
     prefixNotice: string
   ): Promise<boolean> => {
     const batchFallback = await findHealthyBatchFallbackProvider(store)
-    stopLiveChannel()
+    if (!isCurrent(speaker, state)) return true
     if (batchFallback) {
+      stopLiveChannel()
       logMainDiagnostic(
         `[LiveSTT:${speaker}] ${prefixNotice}; auto-switching to batch ${batchFallback}`
       )
       emitLiveEvent({
+        streamId: state.streamId,
         speaker,
         text: '',
         isFinal: true,
@@ -150,8 +199,9 @@ export function registerSttHandlers(
   }
 
   const connectLiveAttempt = async (speaker: SpeakerRole, state: SpeakerLiveSession): Promise<void> => {
-    if (generationBySpeaker.get(speaker) !== state.generation) return
-    if (!requestedSpeakers.has(speaker)) return
+    if (!isCurrent(speaker, state)) return
+    const attempt = ++state.attempt
+    const isActiveAttempt = (): boolean => isCurrent(speaker, state) && state.attempt === attempt
 
     const settings = store.getSettings()
     while (
@@ -164,13 +214,17 @@ export function registerSttHandlers(
     }
 
     if (state.index >= state.candidates.length) {
+      connectingSpeakers.add(speaker)
       const switched = await triggerBatchFallback(
         speaker,
+        state,
         `Live STT unavailable (${state.firstFailureReason || 'connection failed'})`
       )
-      if (!switched) {
+      if (!switched && isActiveAttempt()) {
+        stopLiveChannel(speaker)
         logMainDiagnostic(`[LiveSTT:${speaker}] all live models failed: ${state.firstFailureReason}`)
         emitLiveEvent({
+          streamId: state.streamId,
           speaker,
           text: '',
           isFinal: true,
@@ -213,8 +267,7 @@ export function registerSttHandlers(
     }
 
     const handleAttemptFailure = (reason: string): void => {
-      if (generationBySpeaker.get(speaker) !== state.generation) return
-      if (!requestedSpeakers.has(speaker)) return
+      if (!isActiveAttempt()) return
 
       const kind = classifyProviderError(reason)
       const shortErr = formatShortError(reason)
@@ -236,6 +289,7 @@ export function registerSttHandlers(
 
       if (!settings.stt.autoFallback && !nextHasSameKey) {
         emitLiveEvent({
+          streamId: state.streamId,
           speaker,
           text: '',
           isFinal: true,
@@ -244,8 +298,7 @@ export function registerSttHandlers(
           model: candidate.model,
           error: reason
         })
-        liveStates.delete(speaker)
-        requestedSpeakers.delete(speaker)
+        stopLiveChannel(speaker)
         return
       }
 
@@ -254,8 +307,7 @@ export function registerSttHandlers(
     }
 
     const handleReconnectNeeded = (): void => {
-      if (generationBySpeaker.get(speaker) !== state.generation) return
-      if (!requestedSpeakers.has(speaker)) return
+      if (!isActiveAttempt()) return
 
       const recentlyActive = Date.now() - (lastAudioSentAt.get(speaker) ?? 0) < 8000
       if (recentlyActive) {
@@ -268,9 +320,17 @@ export function registerSttHandlers(
     }
 
     const handleIdleSleep = (): void => {
-      if (generationBySpeaker.get(speaker) !== state.generation) return
-      if (!requestedSpeakers.has(speaker)) return
+      if (!isActiveAttempt()) return
       idleClosedSpeakers.add(speaker)
+    }
+
+    const onEvent = (ev: LiveTranscriptEvent): void => {
+      if (isActiveAttempt()) {
+        emitLiveEvent({ ...maybeEmitSwitchNotice(ev), streamId: state.streamId })
+      }
+    }
+    const onSuccess = (): void => {
+      if (isActiveAttempt()) sttCooldowns.markSuccess(cacheKey)
     }
 
     if (candidate.provider === 'gemini-live-transcribe') {
@@ -282,34 +342,39 @@ export function registerSttHandlers(
           apiKey: candidate.apiKey ?? store.getApiKey('gemini'),
           model: candidate.model,
           language: settings.stt.language,
-          onSuccess: () => sttCooldowns.markSuccess(cacheKey),
-          onEvent: (ev) => emitLiveEvent(maybeEmitSwitchNotice(ev)),
+          onSuccess,
+          onEvent,
           onReconnectNeeded: handleReconnectNeeded,
           onIdleSleep: handleIdleSleep,
           onFailure: (reason) => handleAttemptFailure(reason)
         })
       } finally {
-        connectingSpeakers.delete(speaker)
+        if (isActiveAttempt()) connectingSpeakers.delete(speaker)
       }
       return
     }
 
     geminiLive.stopChannel(speaker)
+    connectingSpeakers.delete(speaker)
     deepgram.startChannel({
       speaker,
       apiKey: candidate.apiKey ?? store.getApiKey('deepgram'),
       model: candidate.model,
       language: settings.stt.language,
       diarize: settings.stt.enableDiarization,
-      onSuccess: () => sttCooldowns.markSuccess(cacheKey),
-      onEvent: (ev) => emitLiveEvent(maybeEmitSwitchNotice(ev)),
+      onSuccess,
+      onEvent,
       onReconnectNeeded: handleReconnectNeeded,
       onFailure: (reason) => handleAttemptFailure(reason)
     })
   }
 
-  const startLiveChannel = async (speaker: SpeakerRole): Promise<boolean> => {
+  const startLiveChannel = async (speaker: SpeakerRole, streamId?: string): Promise<boolean> => {
     const settings = store.getSettings()
+    if (settings.llm.offline) {
+      stopLiveChannel(speaker)
+      return false
+    }
     const nextGen = (generationBySpeaker.get(speaker) ?? 0) + 1
     generationBySpeaker.set(speaker, nextGen)
     requestedSpeakers.add(speaker)
@@ -321,6 +386,8 @@ export function registerSttHandlers(
       primaryProvider === 'deepgram' ? settings.stt.deepgramModel : settings.stt.geminiLiveModel
 
     const state: SpeakerLiveSession = {
+      streamId,
+      attempt: 0,
       generation: nextGen,
       candidates: buildLiveSttCandidates(store),
       index: 0,
@@ -339,11 +406,11 @@ export function registerSttHandlers(
       connectingSpeakers.add(speaker)
       let switched = false
       try {
-        switched = await triggerBatchFallback(speaker, 'Live STT in cooldown after timeout')
+        switched = await triggerBatchFallback(speaker, state, 'Live STT in cooldown after timeout')
       } finally {
-        connectingSpeakers.delete(speaker)
+        if (isCurrent(speaker, state)) connectingSpeakers.delete(speaker)
       }
-      if (switched) {
+      if (switched || !isCurrent(speaker, state)) {
         return true
       }
     }
@@ -354,6 +421,10 @@ export function registerSttHandlers(
 
   const sendLiveChunk = (speaker: SpeakerRole, pcmBuffer: ArrayBuffer): void => {
     if (!requestedSpeakers.has(speaker)) return
+    if (store.getSettings().llm.offline) {
+      stopLiveChannel(speaker)
+      return
+    }
     const bytes = new Uint8Array(pcmBuffer)
     lastAudioSentAt.set(speaker, Date.now())
 
@@ -375,7 +446,7 @@ export function registerSttHandlers(
         idleClosedSpeakers.delete(speaker)
         void connectLiveAttempt(speaker, liveState)
       } else {
-        void startLiveChannel(speaker)
+        void startLiveChannel(speaker, liveState?.streamId)
         liveState = liveStates.get(speaker)
       }
     }
@@ -388,7 +459,9 @@ export function registerSttHandlers(
     }
   }
 
-  ipcMain.handle('stt:live:start', (_ev, speaker: SpeakerRole) => startLiveChannel(speaker))
+  ipcMain.handle('stt:live:start', (_ev, speaker: SpeakerRole, streamId?: string) =>
+    startLiveChannel(speaker, streamId)
+  )
   ipcMain.on(
     'stt:live:chunk',
     (_ev, payload: { speaker: SpeakerRole; pcmBuffer: ArrayBuffer }) =>
@@ -417,8 +490,7 @@ export function registerSttHandlers(
 
   return {
     stopAll: () => {
-      deepgram.stopAll()
-      geminiLive.stopAll()
+      stopLiveChannel()
     }
   }
 }

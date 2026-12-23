@@ -11,7 +11,8 @@ import type { LocalDataStore } from './storageHandlers'
 async function extractTextViaVisionOcr(
   store: LocalDataStore,
   images: ChatImageInput[],
-  filename: string
+  filename: string,
+  signal: AbortSignal
 ): Promise<string> {
   const settings = store.getSettings()
   let extracted = ''
@@ -36,7 +37,7 @@ async function extractTextViaVisionOcr(
         temperature: 0,
         maxTokens: 2500,
         geminiThinkingLevel: 'minimal',
-        signal: AbortSignal.timeout(45000),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
         onDelta: (chunk) => {
           extracted += chunk
         }
@@ -53,13 +54,15 @@ async function extractTextViaVisionOcr(
 async function resolveParsedDocumentText(
   store: LocalDataStore,
   parsed: { text: string; ocrImages?: ChatImageInput[] },
-  label: string
+  label: string,
+  signal: AbortSignal
 ): Promise<string> {
+  signal.throwIfAborted()
   if (parsed.text.trim().length >= 80) {
     return parsed.text.trim()
   }
   if (parsed.ocrImages && parsed.ocrImages.length > 0) {
-    const ocrText = await extractTextViaVisionOcr(store, parsed.ocrImages, label)
+    const ocrText = await extractTextViaVisionOcr(store, parsed.ocrImages, label, signal)
     return [parsed.text.trim(), ocrText].filter(Boolean).join('\n\n').trim()
   }
   return parsed.text.trim()
@@ -67,17 +70,21 @@ async function resolveParsedDocumentText(
 
 async function maybeAttachOllamaEmbeddings(
   chunks: StoredChunk[],
-  store: LocalDataStore
+  store: LocalDataStore,
+  signal: AbortSignal
 ): Promise<StoredChunk[]> {
   const settings = store.getSettings()
   if (!settings.persona.useOllamaEmbeddings) return chunks
 
   const out: StoredChunk[] = []
   for (const chunk of chunks) {
+    signal.throwIfAborted()
     const emb = await fetchOllamaEmbedding(
       settings.llm.ollamaBaseUrl,
       settings.persona.ollamaEmbeddingModel || 'nomic-embed-text',
-      chunk.text
+      chunk.text,
+      settings.llm.offline,
+      signal
     )
     out.push(emb ? { ...chunk, embedding: emb } : chunk)
   }
@@ -86,6 +93,7 @@ async function maybeAttachOllamaEmbeddings(
 
 async function addDocumentToStore(
   store: LocalDataStore,
+  signal: AbortSignal,
   input: {
     name: string
     kind: DocumentKind
@@ -94,9 +102,11 @@ async function addDocumentToStore(
     sizeBytes: number
   }
 ): Promise<ContextDocument> {
+  signal.throwIfAborted()
   const id = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   const rawChunks = chunkDocument(id, input.name, input.kind, input.text)
-  const chunks = await maybeAttachOllamaEmbeddings(rawChunks, store)
+  const chunks = await maybeAttachOllamaEmbeddings(rawChunks, store, signal)
+  signal.throwIfAborted()
 
   const doc: ContextDocument = {
     id,
@@ -120,10 +130,12 @@ async function addDocumentToStore(
 export function registerRagHandlers(
   store: LocalDataStore,
   getMainWindow: () => BrowserWindow | null
-): void {
+): () => void {
+  let imports = new AbortController()
   ipcMain.handle('rag:list-docs', () => store.getDocuments())
 
   ipcMain.handle('rag:open-and-ingest-files', async (_ev, kind: DocumentKind) => {
+    const { signal } = imports
     const win = getMainWindow()
     const result = await dialog.showOpenDialog(win ?? undefined!, {
       title: 'Select Resume, Job Description, Spreadsheet, or Image Documents',
@@ -155,13 +167,14 @@ export function registerRagHandlers(
 
     const added: ContextDocument[] = []
     for (const filePath of result.filePaths) {
+      signal.throwIfAborted()
       const fileLabel = basename(filePath)
       const parsed = await parseDocumentFromPath(filePath)
-      const extractedText = await resolveParsedDocumentText(store, parsed, fileLabel)
+      const extractedText = await resolveParsedDocumentText(store, parsed, fileLabel, signal)
       if (!extractedText) {
         throw new Error(`No extractable text found in ${fileLabel}`)
       }
-      const doc = await addDocumentToStore(store, {
+      const doc = await addDocumentToStore(store, signal, {
         name: fileLabel,
         kind,
         text: extractedText,
@@ -180,16 +193,17 @@ export function registerRagHandlers(
       _ev,
       payload: { name: string; kind: DocumentKind; buffer: ArrayBuffer }
     ) => {
+      const { signal } = imports
       const parsed = await parseDocumentFromBuffer(
         Buffer.from(payload.buffer),
         payload.name,
         payload.name
       )
-      const extractedText = await resolveParsedDocumentText(store, parsed, payload.name)
+      const extractedText = await resolveParsedDocumentText(store, parsed, payload.name, signal)
       if (!extractedText) {
         throw new Error(`No extractable text found in ${payload.name}`)
       }
-      const doc = await addDocumentToStore(store, {
+      const doc = await addDocumentToStore(store, signal, {
         name: payload.name,
         kind: payload.kind,
         text: extractedText,
@@ -206,11 +220,12 @@ export function registerRagHandlers(
       _ev,
       payload: { name: string; kind: DocumentKind; text: string }
     ) => {
+      const { signal } = imports
       const trimmed = payload.text.trim()
       if (!trimmed) {
         throw new Error('Cannot save empty document text.')
       }
-      const doc = await addDocumentToStore(store, {
+      const doc = await addDocumentToStore(store, signal, {
         name: payload.name.trim() || `${payload.kind.toUpperCase()} Note`,
         kind: payload.kind,
         text: trimmed,
@@ -238,10 +253,16 @@ export function registerRagHandlers(
         payload.topK ?? 5,
         {
           enabled: settings.persona.useOllamaEmbeddings,
+          offline: settings.llm.offline,
+          signal: imports.signal,
           baseUrl: settings.llm.ollamaBaseUrl,
           model: settings.persona.ollamaEmbeddingModel || 'nomic-embed-text'
         }
       )
     }
   )
+  return () => {
+    imports.abort()
+    imports = new AbortController()
+  }
 }

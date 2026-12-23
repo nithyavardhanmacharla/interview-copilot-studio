@@ -3,6 +3,10 @@ import type { STTBatchProvider, STTUploadParams } from './types'
 
 const sttClientCache = new Map<string, GoogleGenAI>()
 
+export function clearGeminiTranscriptionClients(): void {
+  sttClientCache.clear()
+}
+
 function getClient(apiKey: string): GoogleGenAI {
   let client = sttClientCache.get(apiKey)
   if (!client) {
@@ -31,6 +35,9 @@ export const geminiTranscribeProvider: STTBatchProvider = {
     }
 
     const ai = getClient(params.apiKey)
+    const signal = params.signal
+      ? AbortSignal.any([params.signal, AbortSignal.timeout(20000)])
+      : AbortSignal.timeout(20000)
     const modelId = params.model || 'gemini-3.5-transcribe'
     const base64Audio = Buffer.from(params.audioBytes).toString('base64')
     const mimeType = params.mimeType || 'audio/wav'
@@ -57,7 +64,7 @@ export const geminiTranscribeProvider: STTBatchProvider = {
                 }
               }
             : undefined
-      })
+      }, { signal })
 
       const directText = (interaction.output_text ?? '').trim()
       if (directText) return directText
@@ -113,6 +120,7 @@ export const geminiTranscribeProvider: STTBatchProvider = {
         }
       ],
       config: {
+        abortSignal: signal,
         maxOutputTokens: 1024,
         thinkingConfig: { thinkingLevel }
       }

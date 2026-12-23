@@ -1,569 +1,372 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
-  Camera,
-  Crop,
-  Eye,
-  EyeOff,
-  Ghost,
-  Highlighter,
-  Lock,
-  Maximize2,
-  Mic,
-  MicOff,
-  Minimize2,
-  Minus,
-  PanelTopOpen,
-  Shield,
-  ShieldAlert,
-  SlidersHorizontal,
-  Sparkles,
-  Square,
-  Unlock,
-  Volume2
+  AudioLines, ChevronDown, Eye, EyeOff, Ghost, GripHorizontal, Headphones, Highlighter,
+  Lock, Maximize2, Mic, Minimize2, Minus, PanelTopOpen, Pause, Scan, Shield,
+  ShieldAlert, SlidersHorizontal, Sparkles, Square, Unlock, Volume2
 } from 'lucide-react'
 import { AUDIO_CAPTURE_MODES, getAudioCaptureMode } from '../../../shared/constants'
+import type { AudioCaptureMode, HotkeyAction } from '../../../shared/types'
+import { AudioMeters } from './AudioMeters'
+import { CaptureButtons } from './ModeSelector'
 import { useAppStore } from '../store/useAppStore'
 
 interface OverlayHeaderProps {
   onToggleListening: () => Promise<void>
 }
 
-function dbToPercent(db: number): number {
-  return Math.max(0, Math.min(100, Math.round(((db + 60) / 60) * 100)))
+const sources = {
+  system: { Icon: Volume2, label: 'System audio', short: 'System' },
+  mic: { Icon: Mic, label: 'Microphone', short: 'Mic' },
+  both: { Icon: Headphones, label: 'System + mic', short: 'Both' }
 }
 
-export const OverlayHeader: React.FC<OverlayHeaderProps> = ({
-  onToggleListening
-}) => {
+const windowButton = 'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-teal-300'
+const menuRow = 'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-slate-200 hover:bg-white/[0.07] focus-visible:outline focus-visible:outline-teal-300 aria-pressed:text-teal-200'
+const menuState = 'ml-auto text-[11px] tabular-nums'
+const shortcuts = [
+  ['Show or hide', 'toggleOverlay'],
+  ['Listen or pause', 'toggleListening'],
+  ['Ask now', 'forceAnswer'],
+  ['Snip', 'regionSnip']
+] as const
+
+function AudioSource({ condensed }: { condensed: boolean }) {
+  const audio = useAppStore((s) => s.settings.audio)
+  const setMode = useAppStore((s) => s.setAudioCaptureMode)
+  const current = getAudioCaptureMode(audio)
+  const { Icon, label, short } = sources[current]
+  const disabled = !audio.captureSystemAudio && !audio.captureMicrophone
+  return (
+    <label
+      title={disabled ? 'Choose an audio source' : `Audio source · ${label}`}
+      className="relative flex h-7 items-center justify-center gap-1.5 rounded-md border border-white/10 bg-white/[0.05] px-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 focus-within:ring-1 focus-within:ring-teal-300 min-[460px]:px-2"
+    >
+      <Icon size={14} className={disabled ? 'text-amber-300' : 'text-slate-300'} />
+      <span className={condensed ? 'hidden min-[450px]:inline' : ''}>
+        <span className="min-[570px]:hidden">{disabled ? 'Off' : short}</span>
+        <span className="hidden min-[570px]:inline">{disabled ? 'Choose audio' : label}</span>
+      </span>
+      <ChevronDown size={12} className="text-slate-400" />
+      <select
+        aria-label="Audio source"
+        value={disabled ? '' : current}
+        className="absolute inset-0 h-full w-full cursor-pointer opacity-0 [color-scheme:dark]"
+        onChange={(event) => void setMode(event.target.value as AudioCaptureMode)}
+      >
+        {disabled && <option value="" disabled>Choose audio</option>}
+        {AUDIO_CAPTURE_MODES.map((mode) => (
+          <option key={mode.id} value={mode.id} title={mode.description}>{sources[mode.id].label}</option>
+        ))}
+      </select>
+    </label>
+  )
+}
+
+export const OverlayHeader: React.FC<OverlayHeaderProps> = ({ onToggleListening }) => {
   const settings = useAppStore((s) => s.settings)
   const activeTab = useAppStore((s) => s.activeTab)
   const focusMode = useAppStore((s) => s.focusMode)
   const isListening = useAppStore((s) => s.isListening)
-  const audioLevels = useAppStore((s) => s.audioLevels)
   const stealthStatus = useAppStore((s) => s.stealthStatus)
   const isStreaming = useAppStore((s) => s.isStreaming)
-  const activeRequestId = useAppStore((s) => s.activeRequestId)
   const saveSettings = useAppStore((s) => s.saveSettings)
-  const setAudioCaptureMode = useAppStore((s) => s.setAudioCaptureMode)
   const toggleFocusMode = useAppStore((s) => s.toggleFocusMode)
-  const triggerAnswer = useAppStore((s) => s.triggerAnswer)
-  const addScreenshot = useAppStore((s) => s.addScreenshot)
-
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
 
-  const isCompact = settings.overlay.compactMode
-  const isPassive = stealthStatus?.interactionMode === 'passive'
-  const isProtected =
-    (stealthStatus?.displayAffinity ?? (settings.overlay.contentProtection ? 0x11 : 0)) === 0x11
-  const audioMode = getAudioCaptureMode(settings.audio)
-  const audioModeMeta =
-    AUDIO_CAPTURE_MODES.find((m) => m.id === audioMode) ?? AUDIO_CAPTURE_MODES[2]
+  const { overlay, hotkeys } = settings
+  const compact = overlay.compactMode
+  const focused = focusMode && activeTab === 'live'
+  const showAsk = compact || focused || activeTab !== 'live'
+  const showCapture = compact || focused || (activeTab !== 'live' && activeTab !== 'transcript')
+  const passive = stealthStatus?.interactionMode === 'passive'
+  const ghost = Boolean(stealthStatus?.clickThroughEnabled)
+  const protectedWindow = stealthStatus ? stealthStatus.displayAffinity === 0x11 : overlay.contentProtection
+  const shortcut = (action: HotkeyAction): string => hotkeys[action].replace('CommandOrControl', 'Ctrl')
 
   useEffect(() => {
     if (!menuOpen) return
-    const onDown = (e: MouseEvent): void => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+    if (passive || ghost) {
+      setMenuOpen(false)
+      return
+    }
+    const closeOutside = (event: Event): void => {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false)
+    }
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
         setMenuOpen(false)
+        triggerRef.current?.focus()
       }
     }
-    window.addEventListener('mousedown', onDown)
-    return () => window.removeEventListener('mousedown', onDown)
-  }, [menuOpen])
-
-  const cycleAudioMode = async (): Promise<void> => {
-    const order = ['both', 'system', 'mic'] as const
-    const next = order[(order.indexOf(audioMode) + 1) % order.length]
-    await setAudioCaptureMode(next)
-  }
+    window.addEventListener('pointerdown', closeOutside)
+    window.addEventListener('focusin', closeOutside)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('pointerdown', closeOutside)
+      window.removeEventListener('focusin', closeOutside)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [menuOpen, passive, ghost])
 
   const toggleCompact = async (): Promise<void> => {
     setMenuOpen(false)
-    const next = !isCompact
+    await window.copilotApi.setCompactMode(!compact)
     useAppStore.setState((s) => ({
-      settings: {
-        ...s.settings,
-        overlay: { ...s.settings.overlay, compactMode: next }
-      }
+      settings: { ...s.settings, overlay: { ...s.settings.overlay, compactMode: !compact } }
     }))
-    await window.copilotApi.setCompactMode(next)
   }
 
   const toggleProtection = async (): Promise<void> => {
-    const next = !settings.overlay.contentProtection
-    const status = await window.copilotApi.setContentProtection(next)
-    useAppStore.getState().setStealthStatus(status)
-    await saveSettings({
-      ...settings,
-      overlay: { ...settings.overlay, contentProtection: next }
-    })
+    const contentProtection = !overlay.contentProtection
+    const status = await window.copilotApi.setContentProtection(contentProtection)
+    useAppStore.setState((s) => ({
+      stealthStatus: status,
+      settings: { ...s.settings, overlay: { ...s.settings.overlay, contentProtection } }
+    }))
   }
 
   const toggleInteraction = async (): Promise<void> => {
-    const next = isPassive ? 'interactive' : 'passive'
-    const status = await window.copilotApi.setInteractionMode(next)
+    const status = await window.copilotApi.setInteractionMode(passive ? 'interactive' : 'passive')
     useAppStore.getState().setStealthStatus(status)
   }
 
   const toggleGhost = async (): Promise<void> => {
-    const next = !(stealthStatus?.clickThroughEnabled ?? false)
-    const status = await window.copilotApi.setGhostMode(next)
+    setMenuOpen(false)
+    const status = await window.copilotApi.setGhostMode(!ghost)
     useAppStore.getState().setStealthStatus(status)
   }
 
-  const toggleCueMode = async (): Promise<void> => {
-    await saveSettings({
-      ...settings,
-      overlay: { ...settings.overlay, cueMode: !settings.overlay.cueMode }
-    })
-  }
-
   const handleOpacityChange = async (val: number): Promise<void> => {
-    const clamped = await window.copilotApi.setWindowOpacity(val)
+    const opacity = await window.copilotApi.setWindowOpacity(val)
     useAppStore.setState((s) => ({
-      settings: {
-        ...s.settings,
-        overlay: { ...s.settings.overlay, opacity: clamped }
-      }
+      settings: { ...s.settings, overlay: { ...s.settings.overlay, opacity } }
     }))
   }
 
-  const handleFullCapture = async (): Promise<void> => {
-    const cap = await window.copilotApi.captureFullScreen()
-    addScreenshot(cap.dataUrl, 'Full Screen')
-    await triggerAnswer({
-      questionOverride:
-        useAppStore.getState().currentQuestion ||
-        'Analyze the full screen capture and provide the solution.',
-      imagesOverride: [
-        ...useAppStore.getState().screenshotQueue.map((s) => s.dataUrl),
-        cap.dataUrl
-      ]
-    })
-  }
-
   const handleAskOrStop = async (): Promise<void> => {
-    if (isStreaming && activeRequestId) {
-      await window.copilotApi.abortLlmStream(activeRequestId)
-      useAppStore.setState({
-        isStreaming: false,
-        activeRequestId: null,
-        streamingStatusText: null
-      })
+    const state = useAppStore.getState()
+    if (state.isStreaming && state.activeRequestId) {
+      useAppStore.setState({ isStreaming: false, activeRequestId: null, streamingStatusText: null })
+      await window.copilotApi.abortLlmStream(state.activeRequestId)
       return
     }
-    await triggerAnswer()
+    await state.triggerAnswer()
+  }
+
+  // Mouse input goes to the window underneath in either mode. Keep the
+  // keyboard shortcut to restore controls visible, even in the floating bar.
+  if (passive || ghost) {
+    const source = sources[getAudioCaptureMode(settings.audio)]
+    return (
+      <header className="flex h-10 shrink-0 items-center gap-2 bg-[#101929]/95 px-3 text-xs text-slate-300">
+        <span className={`flex shrink-0 items-center gap-1.5 ${isListening ? 'text-teal-200' : ''}`}>
+          <source.Icon size={14} />
+          {isListening ? source.short : 'Paused'}
+        </span>
+        {isListening && (
+          <div className="flex flex-col gap-0.5">
+            <AudioMeters variant="header" />
+          </div>
+        )}
+        <span className="ml-auto flex min-w-0 items-center gap-1.5">
+          {passive ? <Lock size={14} /> : <Ghost size={14} />}
+          {passive ? 'Unlock' : 'Enable clicks'}
+          <kbd className="rounded bg-white/10 px-1.5 py-1 text-[11px] text-teal-200">
+            {shortcut(passive ? 'toggleInteraction' : 'toggleGhost')}
+          </kbd>
+        </span>
+      </header>
+    )
   }
 
   return (
     <header
-      className={`drag-region relative z-30 flex flex-col bg-slate-950/85 px-2.5 ${
-        isCompact ? 'py-1.5' : 'border-b border-white/10 py-1'
-      }`}
+      className={`drag-region relative z-30 flex shrink-0 items-center bg-[#101929]/95 px-2 min-[460px]:px-3 ${focused ? 'h-10' : 'h-11'}`}
     >
-      <div className="flex items-center justify-between gap-1.5">
-        {/* Left: Listening Dot + Stealth Status + Focus / Audio Source */}
-        <div className="flex min-w-0 items-center gap-1">
-          <span
-            title={isListening ? 'Audio listening active' : 'Listening paused'}
-            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              isListening
-                ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]'
-                : 'bg-slate-600'
-            }`}
-          />
-
-          <button
-            onClick={() => void toggleProtection()}
-            title="Toggle hiding this window from screen sharing & recording (WDA_EXCLUDEFROMCAPTURE)"
-            className={`no-drag flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
-              isProtected
-                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
-            }`}
-          >
-            {isProtected ? (
-              <>
-                <Shield className="h-3 w-3" />
-                <span className="hidden md:inline">Hidden on Share</span>
-                <span className="md:hidden">Hidden</span>
-              </>
-            ) : (
-              <>
-                <ShieldAlert className="h-3 w-3" /> Visible
-              </>
-            )}
-          </button>
-
-          <button
-            onClick={() => void toggleInteraction()}
-            title={
-              isPassive
-                ? "Passive Lock active (window won't steal focus). Click or press Ctrl+Shift+I to unlock."
-                : 'Unlocked (clickable) — Click or press Ctrl+Shift+I before sharing screen to stop focus-stealing'
-            }
-            className={`no-drag flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
-              isPassive
-                ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
-                : 'border-amber-400/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-            }`}
-          >
-            {isPassive ? (
-              <>
-                <Lock className="h-2.5 w-2.5" /> Locked
-              </>
-            ) : (
-              <>
-                <Unlock className="h-2.5 w-2.5 text-amber-300" />
-                <span className="hidden sm:inline">Unlocked · Lock</span>
-                <span className="sm:hidden">Lock</span>
-              </>
-            )}
-          </button>
-
-          {focusMode && activeTab === 'live' && !isCompact && (
-            <button
-              onClick={toggleFocusMode}
-              title="Exit Max Answer Focus mode and restore tabs & question bar"
-              className="no-drag flex shrink-0 items-center gap-1 rounded-full border border-sky-400/40 bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/30"
-            >
-              <PanelTopOpen className="h-2.5 w-2.5" />
-              <span>Controls</span>
-            </button>
-          )}
-
-          {/* Quick Audio Mode Cycle Pill & Live Meters */}
-          <div className="hidden items-center gap-1.5 sm:flex">
-            <button
-              onClick={() => void cycleAudioMode()}
-              title={`${audioModeMeta.description} (Click to cycle: System+Mic / System / Mic)`}
-              className={`no-drag rounded-full border px-2 py-0.5 text-[9.5px] font-semibold transition ${
-                audioMode === 'system'
-                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                  : audioMode === 'mic'
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                    : 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300'
-              }`}
-            >
-              {audioModeMeta.shortLabel}
-            </button>
-
-            <div
-              className={`flex items-center gap-1 ${
-                settings.audio.captureSystemAudio ? '' : 'opacity-30'
-              }`}
-              title={
-                settings.audio.captureSystemAudio
-                  ? `System Audio: ${audioLevels.interviewerDb} dB`
-                  : 'System Audio muted'
-              }
-            >
-              <Volume2 className="h-3 w-3 text-sky-400" />
-              <div className="h-1.5 w-7 overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className={`h-full transition-all duration-75 ${
-                    audioLevels.interviewerSpeaking ? 'bg-sky-400' : 'bg-sky-600/60'
-                  }`}
-                  style={{ width: `${dbToPercent(audioLevels.interviewerDb)}%` }}
-                />
-              </div>
-            </div>
-
-            <div
-              className={`flex items-center gap-1 ${
-                settings.audio.captureMicrophone ? '' : 'opacity-30'
-              }`}
-              title={
-                settings.audio.captureMicrophone
-                  ? `Microphone: ${audioLevels.userDb} dB`
-                  : 'Microphone muted'
-              }
-            >
-              <Mic className="h-3 w-3 text-emerald-400" />
-              <div className="h-1.5 w-7 overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className={`h-full transition-all duration-75 ${
-                    audioLevels.userSpeaking ? 'bg-emerald-400' : 'bg-emerald-600/60'
-                  }`}
-                  style={{ width: `${dbToPercent(audioLevels.userDb)}%` }}
-                />
-              </div>
-            </div>
+      <div className="no-drag flex shrink-0 items-center gap-1.5">
+        <button
+          onClick={() => void onToggleListening()}
+          title={`${isListening ? 'Pause listening' : 'Start listening'} (${shortcut('toggleListening')})`}
+          aria-pressed={isListening}
+          className={`flex h-7 w-[76px] items-center justify-center gap-1.5 rounded-md text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-teal-200 ${isListening
+            ? 'bg-teal-300/10 text-teal-200 ring-1 ring-inset ring-teal-300/40 hover:bg-teal-300/20'
+            : 'bg-teal-300 text-slate-950 hover:bg-teal-200'}`}
+        >
+          {isListening ? <Pause size={14} fill="currentColor" /> : <AudioLines size={16} />}
+          {isListening ? 'Pause' : 'Listen'}
+        </button>
+        <AudioSource condensed={showAsk} />
+        {isListening && (
+          <div className={`ml-0.5 hidden flex-col gap-0.5 ${showAsk ? 'min-[640px]:flex' : 'min-[450px]:flex'}`}>
+            <AudioMeters variant="header" />
           </div>
-        </div>
+        )}
+      </div>
+      <div className="flex min-w-0 flex-1 items-center justify-center overflow-hidden text-slate-600" title="Drag to move the window">
+        <GripHorizontal size={18} />
+      </div>
 
-        {/* Right: Primary Controls & Window Actions */}
-        <div className="no-drag flex shrink-0 items-center gap-1">
-          <button
-            onClick={() => void onToggleListening()}
-            title="Start or Pause live audio listening (Ctrl+Shift+L)"
-            className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
-              isListening
-                ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-500/35 hover:bg-rose-500/30'
-                : 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/35 hover:bg-emerald-500/30'
-            }`}
-          >
-            {isListening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-            <span>{isListening ? 'Pause' : 'Listen'}</span>
-          </button>
-
+      <div className="no-drag flex shrink-0 items-center gap-0.5 text-slate-300">
+        {showAsk && (
           <button
             onClick={() => void handleAskOrStop()}
-            title={
-              isStreaming
-                ? 'Stop generating current response'
-                : 'Generate AI answer now (Ctrl+Shift+Space)'
-            }
-            className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
-              isStreaming
-                ? 'bg-rose-500/25 text-rose-100 ring-1 ring-rose-400/40 hover:bg-rose-500/35'
-                : 'bg-sky-500/25 text-sky-100 ring-1 ring-sky-400/35 hover:bg-sky-500/40'
-            }`}
+            title={isStreaming ? 'Stop answering' : `Ask now (${shortcut('forceAnswer')})`}
+            className={`flex h-7 w-14 items-center justify-center gap-1 rounded-md text-xs font-semibold transition-colors ${isStreaming
+              ? 'bg-rose-400/15 text-rose-200 hover:bg-rose-400/25'
+              : 'bg-white/[0.07] text-slate-100 hover:bg-white/15'}`}
           >
-            {isStreaming ? (
-              <>
-                <Square className="h-3 w-3 fill-current" />
-                <span>Stop</span>
-              </>
-            ) : (
-              <>
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>Ask</span>
-              </>
-            )}
+            {isStreaming ? <Square size={12} fill="currentColor" /> : <Sparkles size={14} />}
+            {isStreaming ? 'Stop' : 'Ask'}
           </button>
-
+        )}
+        {showCapture && (
+          <div className={compact ? 'flex' : 'hidden min-[555px]:flex'}>
+            <CaptureButtons compact />
+          </div>
+        )}
+        {activeTab === 'live' && !compact && (
           <button
-            onClick={() => void window.copilotApi.openSnipper()}
-            title="Capture a selected area on screen (Ctrl+Shift+S)"
-            className="flex items-center gap-1 rounded-md bg-white/5 p-1.5 text-[11px] text-slate-300 hover:bg-white/15 hover:text-white md:px-2 md:py-1"
+            onClick={toggleFocusMode}
+            aria-pressed={focused}
+            aria-label={focused ? 'Exit focus' : 'Focus on answer'}
+            title={focused ? 'Show the question and controls' : 'Focus on the answer'}
+            className={`${windowButton} gap-1 min-[465px]:w-auto min-[465px]:px-2 ${focused ? 'bg-teal-300/10 !text-teal-200' : ''}`}
           >
-            <Crop className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Snip</span>
+            {focused ? <PanelTopOpen size={16} /> : <Scan size={16} />}
+            <span className="hidden text-xs font-medium min-[465px]:inline">{focused ? 'Exit focus' : 'Focus'}</span>
           </button>
-
-          <button
-            onClick={() => void handleFullCapture()}
-            title="Capture full screen & analyze (Ctrl+Shift+F)"
-            className="flex items-center gap-1 rounded-md bg-white/5 p-1.5 text-[11px] text-slate-300 hover:bg-white/15 hover:text-white md:px-2 md:py-1"
-          >
-            <Camera className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Screen</span>
-          </button>
-
-          {!isCompact && (
+        )}
+        {!compact && (
+          <div className="relative" ref={menuRef}>
             <button
-              onClick={() => void toggleCueMode()}
-              title="Cue Mode: dim surrounding prose and keep bold trigger words bright amber (Ctrl+Shift+B)"
-              className={`flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] font-semibold transition ${
-                settings.overlay.cueMode
-                  ? 'border border-amber-400/45 bg-amber-500/20 text-amber-200'
-                  : 'bg-white/5 text-slate-300 hover:bg-white/15 hover:text-white'
-              }`}
+              ref={triggerRef}
+              aria-label="Window and privacy controls"
+              aria-expanded={menuOpen}
+              aria-controls={menuOpen ? 'window-controls' : undefined}
+              onClick={() => setMenuOpen(!menuOpen)}
+              title="Window and privacy controls"
+              className={`${windowButton} relative ${menuOpen ? 'bg-white/10' : ''}`}
             >
-              <Highlighter className="h-3.5 w-3.5 text-amber-300" />
-              <span className="hidden lg:inline">Cue Mode</span>
-              <span className="lg:hidden">Cue</span>
+              <SlidersHorizontal size={15} />
+              {(overlay.incognitoMode || !protectedWindow) && (
+                <span className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${protectedWindow ? 'bg-teal-300' : 'bg-amber-300'}`} />
+              )}
             </button>
-          )}
-
-          {/* Display, Opacity, Ghost & Shortcuts Popover */}
-          {!isCompact && (
-            <div className="relative" ref={menuRef}>
-              <button
-                onClick={() => setMenuOpen((o) => !o)}
-                title="Display, Opacity, Ghost Mode & Shortcuts"
-                className={`rounded-md p-1.5 transition ${
-                  menuOpen || stealthStatus?.clickThroughEnabled
-                    ? 'bg-purple-500/25 text-purple-200 ring-1 ring-purple-400/40'
-                    : 'bg-white/5 text-slate-300 hover:bg-white/15 hover:text-white'
-                }`}
+            {menuOpen && (
+              <div
+                id="window-controls"
+                role="group"
+                aria-label="Window and privacy controls"
+                className="absolute -right-[84px] top-9 z-50 max-h-[calc(100vh-54px)] w-72 overflow-y-auto rounded-xl border border-white/15 bg-[#121e31] p-2 text-xs text-slate-200 shadow-2xl"
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-              </button>
-
-              {menuOpen && (
-                <div className="absolute right-0 top-9 z-50 w-64 rounded-xl border border-white/15 bg-slate-950/95 p-3 text-[11px] shadow-2xl backdrop-blur-md">
-                  <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Window & Stealth Controls
+                {showCapture && (
+                  <div className="flex items-center gap-1 border-b border-white/10 pb-1 min-[555px]:hidden" onClick={() => setMenuOpen(false)}>
+                    <span className="mr-auto pl-2">Capture and ask</span>
+                    <CaptureButtons compact />
                   </div>
-
-                  {/* Opacity */}
-                  <div className="mb-2.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-2">
-                    <div className="mb-1 flex items-center justify-between text-slate-300">
-                      <span className="flex items-center gap-1.5">
-                        <Eye className="h-3.5 w-3.5 text-sky-400" /> Opacity
-                      </span>
-                      <span className="font-mono text-sky-300">
-                        {Math.round(settings.overlay.opacity * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.3}
-                      max={1}
-                      step={0.05}
-                      value={settings.overlay.opacity}
-                      onChange={(e) => void handleOpacityChange(Number(e.target.value))}
-                      className="w-full accent-sky-400"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <button
-                      onClick={() => void toggleCueMode()}
-                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
-                        settings.overlay.cueMode
-                          ? 'border-amber-400/40 bg-amber-500/20 text-amber-100'
-                          : 'border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Highlighter className="h-3.5 w-3.5 text-amber-300" />
-                        <span>Cue Mode (Dim Text)</span>
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400">
-                        {settings.overlay.cueMode ? 'ON · Ctrl+Shift+B' : 'Ctrl+Shift+B'}
-                      </span>
-                    </button>
-
-                    <button
-                      onClick={() => void toggleGhost()}
-                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
-                        stealthStatus?.clickThroughEnabled
-                          ? 'border-purple-400/40 bg-purple-500/20 text-purple-100'
-                          : 'border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Ghost className="h-3.5 w-3.5 text-purple-300" />
-                        <span>Click-Through Ghost</span>
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400">
-                        {stealthStatus?.clickThroughEnabled ? 'ON' : 'Ctrl+Shift+G'}
-                      </span>
-                    </button>
-
-                    <button
-                      onClick={() =>
-                        void saveSettings({
-                          ...settings,
-                          overlay: {
-                            ...settings.overlay,
-                            incognitoMode: !settings.overlay.incognitoMode
-                          }
-                        })
-                      }
-                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
-                        settings.overlay.incognitoMode
-                          ? 'border-purple-400/40 bg-purple-500/20 text-purple-100'
-                          : 'border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <EyeOff className="h-3.5 w-3.5 text-purple-300" />
-                        <span>Incognito (No History)</span>
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400">
-                        {settings.overlay.incognitoMode ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
-
-                    <button
-                      onClick={() => void toggleInteraction()}
-                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
-                        isPassive
-                          ? 'border-sky-400/40 bg-sky-500/15 text-sky-100'
-                          : 'border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        {isPassive ? (
-                          <Lock className="h-3.5 w-3.5 text-sky-300" />
-                        ) : (
-                          <Unlock className="h-3.5 w-3.5 text-amber-300" />
-                        )}
-                        <span>{isPassive ? 'Passive Stealth Lock' : 'Lock Passive Stealth'}</span>
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400">Ctrl+Shift+I</span>
-                    </button>
-                  </div>
-
-                  {/* Quick Window Size Presets */}
-                  <div className="mt-2.5 border-t border-white/10 pt-2">
-                    <div className="mb-1.5 text-[10px] font-semibold text-slate-300">
-                      Overlay Window Size
-                    </div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {[
-                        { label: 'Compact', w: 480, h: 420 },
-                        { label: 'Comfort', w: 580, h: 620 },
-                        { label: 'Tall', w: 680, h: 760 }
-                      ].map((preset) => (
-                        <button
-                          key={preset.label}
-                          onClick={() => {
-                            void window.copilotApi.setWindowSize(preset.w, preset.h)
-                            setMenuOpen(false)
-                          }}
-                          className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-slate-200 hover:border-sky-400/40 hover:bg-sky-500/15"
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="mt-2.5 border-t border-white/10 pt-2 text-[10px] text-slate-400">
-                    <div className="mb-1 font-semibold text-slate-300">Quick Shortcuts</div>
-                    <div className="grid grid-cols-2 gap-x-2 gap-y-0.5">
-                      <span>Show / Hide:</span>
-                      <span className="text-right font-mono text-sky-300">Ctrl+Shift+H</span>
-                      <span>Listen / Pause:</span>
-                      <span className="text-right font-mono text-sky-300">Ctrl+Shift+L</span>
-                      <span>Ask AI Now:</span>
-                      <span className="text-right font-mono text-sky-300">Ctrl+Shift+Space</span>
-                      <span>Region Snip:</span>
-                      <span className="text-right font-mono text-sky-300">Ctrl+Shift+S</span>
-                    </div>
+                )}
+                <label className="flex items-center gap-2 p-2">
+                  <Eye size={14} /> Opacity
+                  <input
+                    aria-label="Window opacity"
+                    type="range" min={0.3} max={1} step={0.05}
+                    value={overlay.opacity}
+                    onChange={(event) => void handleOpacityChange(Number(event.target.value))}
+                    className="ml-auto w-32 accent-teal-300"
+                  />
+                  <span className="w-9 text-right tabular-nums text-teal-200">{Math.round(overlay.opacity * 100)}%</span>
+                </label>
+                {showCapture && (
+                  <button
+                    className={menuRow}
+                    aria-pressed={overlay.cueMode}
+                    onClick={() => void saveSettings({ ...settings, overlay: { ...overlay, cueMode: !overlay.cueMode } })}
+                  >
+                    <Highlighter size={15} /> Cue mode
+                    <span className={menuState}>{overlay.cueMode ? 'On' : 'Off'} · {shortcut('toggleCueMode')}</span>
+                  </button>
+                )}
+                <button
+                  className={menuRow}
+                  aria-pressed={overlay.incognitoMode}
+                  title="Switching starts a new session and clears the current answer."
+                  onClick={() => void saveSettings({ ...settings, overlay: { ...overlay, incognitoMode: !overlay.incognitoMode } })}
+                >
+                  <EyeOff size={15} /> Incognito · No history
+                  <span className={menuState}>{overlay.incognitoMode ? 'On' : 'Off'}</span>
+                </button>
+                <button className={menuRow} onClick={() => void toggleProtection()} aria-pressed={overlay.contentProtection}>
+                  {protectedWindow ? <Shield size={15} /> : <ShieldAlert size={15} className="text-amber-300" />}
+                  Capture protection
+                  <span className={menuState}>{protectedWindow ? 'On' : overlay.contentProtection ? 'Unavailable' : 'Off'}</span>
+                </button>
+                <button className={menuRow} onClick={() => void toggleInteraction()} aria-pressed={passive}>
+                  {passive ? <Lock size={15} /> : <Unlock size={15} />}
+                  Passive lock
+                  <span className={menuState}>{passive ? 'On' : 'Off'} · {shortcut('toggleInteraction')}</span>
+                </button>
+                <button className={menuRow} onClick={() => void toggleGhost()} aria-pressed={ghost}>
+                  <Ghost size={15} /> Click-through
+                  <span className={menuState}>{ghost ? 'On' : 'Off'} · {shortcut('toggleGhost')}</span>
+                </button>
+                <div className="mt-1 border-t border-white/10 px-2 pt-2">
+                  <div className="mb-1.5 font-medium">Window size</div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {[
+                      { label: 'Compact', w: 480, h: 420 },
+                      { label: 'Comfort', w: 580, h: 620 },
+                      { label: 'Tall', w: 680, h: 760 }
+                    ].map(({ label, w, h }) => (
+                      <button
+                        key={label}
+                        onClick={() => {
+                          void window.copilotApi.setWindowSize(w, h)
+                          setMenuOpen(false)
+                        }}
+                        className="h-7 rounded-md bg-white/[0.06] text-[11px] hover:bg-teal-300/10 hover:text-teal-200"
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              )}
-            </div>
-          )}
-
-          <button
-            onClick={() => void toggleCompact()}
-            title={isCompact ? 'Expand Overlay Panel' : 'Collapse to Slim Floating Bar'}
-            className="rounded-md bg-white/5 p-1.5 text-slate-300 hover:bg-white/15 hover:text-white"
-          >
-            {isCompact ? (
-              <Maximize2 className="h-3.5 w-3.5" />
-            ) : (
-              <Minimize2 className="h-3.5 w-3.5" />
+                <div className="mx-2 mt-2 space-y-1 border-t border-white/10 py-2 text-[11px]">
+                  {shortcuts.map(([label, action]) => (
+                    <div key={action} className="flex justify-between text-slate-400">
+                      {label}<kbd className="text-slate-200">{shortcut(action)}</kbd>
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
-          </button>
-
-          <button
-            onClick={() => void window.copilotApi.minimizeWindow()}
-            title={
-              settings.overlay.contentProtection && !settings.overlay.stealthTrayHidden
-                ? 'Minimize to System Tray (Restore via Tray or Ctrl+Shift+H)'
-                : 'Minimize Window'
-            }
-            className="rounded-md bg-white/5 p-1.5 text-slate-300 hover:bg-white/15 hover:text-white"
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            onClick={() => void window.copilotApi.hideWindow()}
-            title="Hide Window (Restore with Ctrl+Shift+H)"
-            className="rounded-md bg-white/5 p-1.5 text-slate-300 hover:bg-rose-500/25 hover:text-rose-200"
-          >
-            <EyeOff className="h-3.5 w-3.5" />
-          </button>
-        </div>
+          </div>
+        )}
+        <button
+          onClick={() => void toggleCompact()}
+          title={compact ? 'Expand window' : 'Collapse to floating bar'}
+          aria-label={compact ? 'Expand window' : 'Collapse to floating bar'}
+          className={windowButton}
+        >
+          {compact ? <Maximize2 size={15} /> : <Minimize2 size={15} />}
+        </button>
+        <button
+          onClick={() => void window.copilotApi.minimizeWindow()}
+          title={overlay.contentProtection && !overlay.stealthTrayHidden ? 'Minimize to tray' : 'Minimize window'}
+          aria-label="Minimize"
+          className={windowButton}
+        >
+          <Minus size={16} />
+        </button>
+        <button
+          onClick={() => void window.copilotApi.hideWindow()}
+          title={`Hide window (${shortcut('toggleOverlay')})`}
+          aria-label="Hide window"
+          className={windowButton}
+        >
+          <EyeOff size={15} />
+        </button>
       </div>
     </header>
   )

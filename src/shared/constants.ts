@@ -133,6 +133,23 @@ export const HOTKEY_LABELS: Record<HotkeyAction, { label: string; category: stri
   modeSystemDesign: { label: 'Mode: System Design', category: 'Navigation & Modes' }
 }
 
+export const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-20b'
+export const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b'
+export const GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo'
+export const GROQ_MODEL_LABELS: Record<string, string> = {
+  [GROQ_DEFAULT_MODEL]: 'GPT-OSS 20B · Default',
+  'openai/gpt-oss-120b': 'GPT-OSS 120B',
+  [GROQ_VISION_MODEL]: 'Qwen 3.8 27B · Text and images'
+}
+export const GROQ_CHAT_MODELS = Object.keys(GROQ_MODEL_LABELS)
+
+export function normalizeGroqModel(value?: string): string {
+  const model = typeof value === 'string' ? value.trim() : ''
+  if (!model || model === 'llama-3.3-70b-versatile') return GROQ_DEFAULT_MODEL
+  if (model === 'meta-llama/llama-4-scout-17b-16e-instruct') return GROQ_VISION_MODEL
+  return model
+}
+
 export const LLM_PROVIDERS: {
   id: LLMProviderId
   name: string
@@ -165,10 +182,7 @@ export const LLM_PROVIDERS: {
   {
     id: 'groq',
     name: 'Groq Cloud',
-    models: [
-      'llama-3.3-70b-versatile',
-      'meta-llama/llama-4-scout-17b-16e-instruct'
-    ],
+    models: GROQ_CHAT_MODELS,
     supportsVision: true,
     needsKey: true
   },
@@ -207,7 +221,7 @@ export const LLM_PROVIDERS: {
   },
   {
     id: 'ollama',
-    name: 'Local Ollama (Offline)',
+    name: 'Ollama',
     models: ['llama3.2', 'qwen2.5vl', 'llava', 'llama3.2-vision'],
     supportsVision: true,
     needsKey: false
@@ -328,7 +342,7 @@ export const STT_MODEL_OPTIONS: Record<
   Exclude<STTProviderId, 'web-speech'>,
   string[]
 > = {
-  'groq-whisper': ['whisper-large-v3-turbo', 'whisper-large-v3'],
+  'groq-whisper': [GROQ_WHISPER_MODEL, 'whisper-large-v3'],
   'openai-whisper': ['gpt-transcribe'],
   deepgram: ['nova-3', 'nova-2', 'nova-2-meeting', 'nova-2-phonecall'],
   'gemini-transcribe': [
@@ -374,10 +388,10 @@ export const STT_PROVIDERS: {
 }[] = [
   {
     id: 'groq-whisper',
-    name: 'Groq Whisper (Fastest · whisper-large-v3-turbo)',
-    description: 'Sub-second cloud transcription — fastest & most reliable for calls (Free Tier supported)',
+    name: 'Groq Whisper',
+    description: 'Transcribes microphone and system audio after a short pause.',
     needsKey: true,
-    keyHint: 'Recommended for fast system audio (~300ms). Uses Groq API Key (console.groq.com)'
+    keyHint: 'Uses the same Groq API key as GPT-OSS answers.'
   },
   {
     id: 'gemini-transcribe',
@@ -429,16 +443,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
     captureSystemAudio: true,
     captureMicrophone: true,
     vadThresholdDb: -50,
-    silenceDurationMs: 550,
+    silenceDurationMs: 450,
     minSpeechDurationMs: 200,
-    maxChunkDurationMs: 4500,
+    maxChunkDurationMs: 6500,
     autoTriggerAnswer: true,
+    earlyTranscription: true,
     autoQuestionLlmCheck: false
   },
   stt: {
     provider: 'groq-whisper',
     language: 'en',
-    groqModel: 'whisper-large-v3-turbo',
+    groqModel: GROQ_WHISPER_MODEL,
     openaiModel: 'gpt-transcribe',
     deepgramModel: 'nova-3',
     geminiTranscribeModel: 'gemini-3.5-transcribe',
@@ -449,10 +464,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
     enableDiarization: true
   },
   llm: {
-    provider: 'gemini',
+    provider: 'groq',
+    offline: false,
     models: {
       gemini: 'gemini-3.5-flash-lite',
-      groq: 'llama-3.3-70b-versatile',
+      groq: GROQ_DEFAULT_MODEL,
       openai: 'gpt-6-luna',
       anthropic: 'claude-3-7-sonnet-latest',
       openrouter: 'anthropic/claude-3.7-sonnet',
@@ -481,8 +497,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   overlay: {
     opacity: 0.9,
-    fontSize: 14,
-    autoScroll: true,
+    fontSize: 16,
+    autoScroll: false,
     compactMode: false,
     cueMode: false,
     contentProtection: true,

@@ -5,15 +5,16 @@ import { useAppStore } from './store/useAppStore'
 import { OverlayHeader } from './components/OverlayHeader'
 import { ModeSelector } from './components/ModeSelector'
 import { LiveAnswerView } from './components/LiveAnswerView'
-import { TranscriptView } from './components/TranscriptView'
-import { ContextHub } from './components/ContextHub'
-import { MockPracticeView } from './components/MockPracticeView'
-import { HistoryView } from './components/HistoryView'
-import { SettingsView } from './components/SettingsView'
+const TranscriptView = React.lazy(() => import('./components/TranscriptView').then((m) => ({ default: m.TranscriptView })))
+const ContextHub = React.lazy(() => import('./components/ContextHub').then((m) => ({ default: m.ContextHub })))
+const MockPracticeView = React.lazy(() => import('./components/MockPracticeView').then((m) => ({ default: m.MockPracticeView })))
+const HistoryView = React.lazy(() => import('./components/HistoryView').then((m) => ({ default: m.HistoryView })))
+const SettingsView = React.lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
 
 export const App: React.FC = () => {
   const initialized = useAppStore((s) => s.initialized)
   const initApp = useAppStore((s) => s.initApp)
+  const sessionEpoch = useAppStore((s) => s.sessionEpoch)
   const activeTab = useAppStore((s) => s.activeTab)
   const settings = useAppStore((s) => s.settings)
   const stealthStatus = useAppStore((s) => s.stealthStatus)
@@ -82,10 +83,10 @@ export const App: React.FC = () => {
         isCompact ? 'justify-center ' : ''
       }${
         isInteractive
-          ? 'border-amber-400/55 shadow-[0_0_24px_rgba(245,158,11,0.16)]'
+          ? 'border-teal-300/40 shadow-2xl'
           : 'border-white/15 shadow-2xl'
       }`}
-      style={{ backgroundColor: 'rgba(13, 16, 23, 0.93)' }}
+      style={{ backgroundColor: 'rgba(12, 18, 29, 0.97)' }}
     >
       <OverlayHeader onToggleListening={toggleListening} />
 
@@ -98,18 +99,18 @@ export const App: React.FC = () => {
                 Initializing AudioDisplayHost...
               </div>
             ) : (
-              <>
-                {activeTab === 'live' && <LiveAnswerView />}
+              <React.Suspense fallback={<div role="status" className="p-3 text-xs text-slate-400">Loading view…</div>}>
+                {activeTab === 'live' && <LiveAnswerView key={sessionEpoch} onToggleListening={toggleListening} />}
                 {activeTab === 'transcript' && (
                   <TranscriptView onToggleListening={toggleListening} />
                 )}
                 {activeTab === 'context' && <ContextHub />}
                 {activeTab === 'mock' && (
-                  <MockPracticeView onToggleListening={toggleListening} />
+                  <MockPracticeView key={sessionEpoch} onToggleListening={toggleListening} />
                 )}
                 {activeTab === 'history' && <HistoryView />}
                 {activeTab === 'settings' && <SettingsView />}
-              </>
+              </React.Suspense>
             )}
           </main>
 

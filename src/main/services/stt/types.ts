@@ -1,6 +1,8 @@
 import type { SpeakerRole, STTProviderId } from '../../../shared/types'
 
 export interface STTUploadParams {
+  signal?: AbortSignal
+  offline?: boolean
   audioBytes: Uint8Array
   mimeType: string
   language: string
@@ -16,6 +18,8 @@ export interface STTBatchProvider {
 }
 
 export async function postMultipartTranscription(options: {
+  signal?: AbortSignal
+  offline?: boolean
   providerLabel: string
   endpoint: string
   apiKey?: string
@@ -55,7 +59,10 @@ export async function postMultipartTranscription(options: {
     method: 'POST',
     headers,
     body: form,
-    signal: AbortSignal.timeout(20000)
+    redirect: options.offline ? 'error' : 'follow',
+    signal: options.signal
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(20000)])
+      : AbortSignal.timeout(20000)
   })
 
   if (!resp.ok) {

@@ -41,7 +41,7 @@ function isRunnableLanguage(lang: string): boolean {
   )
 }
 
-function extractText(node: React.ReactNode): string {
+export function extractText(node: React.ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') {
     return String(node)
   }
@@ -131,7 +131,7 @@ const PreBlock: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
               <button
                 onClick={() => void handleRunSnippet()}
                 disabled={running}
-                title="Dry-run snippet locally in temp sandbox (3.5s limit)"
+                title="Run in local WebAssembly with stdin only (3.5s limit). Host files, network and third-party modules are unavailable."
                 className="flex items-center gap-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/35 disabled:opacity-50"
               >
                 {running ? (

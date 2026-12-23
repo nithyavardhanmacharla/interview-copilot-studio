@@ -131,6 +131,7 @@ export interface AudioSettings {
   minSpeechDurationMs: number // filter clicks/coughs shorter than this
   maxChunkDurationMs: number // e.g., 8000 ms
   autoTriggerAnswer: boolean
+  earlyTranscription?: boolean
   autoQuestionLlmCheck: boolean
 }
 
@@ -152,6 +153,8 @@ export type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh
 
 export interface LLMSettings {
   provider: LLMProviderId
+  offline: boolean
+  previousProviders?: { llm: LLMProviderId; stt: STTProviderId }
   models: Record<LLMProviderId, string>
   ollamaBaseUrl: string
   openrouterCustomModel: string
@@ -206,6 +209,8 @@ export interface TranscriptEntry {
   speakerLabel?: string
   text: string
   timestamp: number
+  /** Last voiced frame before a detected pause, in Unix milliseconds. */
+  speechEndedAt?: number
   isFinal: boolean
   sttLatencyMs?: number
   provider?: string
@@ -303,6 +308,7 @@ export interface CompanionStatus {
 
 export interface LLMStreamRequest {
   requestId: string
+  speechEndedAt?: number
   mode: InterviewMode
   question: string
   transcriptContext: string
@@ -328,6 +334,7 @@ export interface LLMStreamEvent {
 }
 
 export interface STTTranscribeRequest {
+  previewId?: string
   audioBuffer: ArrayBuffer
   mimeType: string
   speaker: SpeakerRole
@@ -345,6 +352,7 @@ export interface STTTranscribeResult {
 }
 
 export interface LiveTranscriptEvent {
+  streamId?: string
   speaker: SpeakerRole
   speakerLabel?: string
   text: string

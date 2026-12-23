@@ -1,13 +1,102 @@
 import { useEffect } from 'react'
 import { useAppStore } from '../store/useAppStore'
 
+// Both live and batch STT update the same pending text. A newer phrase, manual
+// answer, pause or session transition invalidates the outstanding classifier.
+function watchQuestions(): { onStreamEnd: (requestId: string) => void; dispose: () => void } {
+  let generation = 0
+  let deferredRequest: string | null = null
+  const checkPending = (): void => {
+    deferredRequest = null
+    const token = ++generation
+    const state = useAppStore.getState()
+    const question = state.pendingAutoQuestion
+    const { audio } = state.settings
+    if (
+      !question || !state.isListening || state.sessionTransitioning || state.answerHeld ||
+      !audio.autoTriggerAnswer || state.activeTab === 'mock' ||
+      (!audio.captureSystemAudio && !audio.captureMicrophone)
+    ) return
+    if (state.isStreaming) {
+      deferredRequest = state.activeRequestId
+      return
+    }
+
+    // Both mode only answers the interviewer. In Mic Only, ask by voice.
+    const questionSpeaker = audio.captureSystemAudio ? 'interviewer' : 'user'
+    let speechEndedAt: number | undefined
+    for (let i = state.transcript.length - 1; i >= 0; i--) {
+      if (state.transcript[i].speaker === questionSpeaker) {
+        speechEndedAt = state.transcript[i].speechEndedAt
+        break
+      }
+    }
+
+    // Coalesce clips released together when an earlier transcription completes.
+    queueMicrotask(async () => {
+      if (token !== generation) return
+      try {
+        const isQuestion = await window.copilotApi.checkIsQuestion(question)
+        if (isQuestion && token === generation && !useAppStore.getState().answerHeld) {
+          await useAppStore.getState().triggerAnswer({
+            questionOverride: question,
+            ...(speechEndedAt !== undefined ? { speechEndedAt } : {})
+          })
+        }
+      } catch (err) {
+        if (token === generation) {
+          useAppStore.getState().setStatusNotice({
+            type: 'error',
+            text: `Automatic question check failed: ${err instanceof Error ? err.message : String(err)}`
+          })
+        }
+      }
+    })
+  }
+  const unsubscribe = useAppStore.subscribe((state, prev) => {
+    if (
+      state.sessionEpoch !== prev.sessionEpoch ||
+      state.sessionTransitioning !== prev.sessionTransitioning ||
+      state.isListening !== prev.isListening ||
+      (state.activeTab === 'mock') !== (prev.activeTab === 'mock') ||
+      state.settings.audio.autoTriggerAnswer !== prev.settings.audio.autoTriggerAnswer ||
+      state.settings.audio.captureSystemAudio !== prev.settings.audio.captureSystemAudio ||
+      state.settings.audio.captureMicrophone !== prev.settings.audio.captureMicrophone ||
+      state.settings.stt.provider !== prev.settings.stt.provider
+    ) {
+      generation++
+      deferredRequest = null
+    } else if (state.pendingAutoQuestion !== prev.pendingAutoQuestion) {
+      checkPending()
+    } else if (state.activeRequestId !== prev.activeRequestId) {
+      generation++
+      if (state.activeRequestId) deferredRequest = null
+    }
+  })
+  return {
+    onStreamEnd: (requestId) => {
+      if (deferredRequest === requestId) checkPending()
+    },
+    dispose: () => {
+      generation++
+      unsubscribe()
+    }
+  }
+}
+
 export function useIpcEvents(toggleListening: () => Promise<void>): void {
   useEffect(() => {
+    const questions = watchQuestions()
     let bufferedReqId: string | null = null
     let bufferedText = ''
     let rafId: number | null = null
+    let flushTimer: ReturnType<typeof setTimeout> | undefined
 
     const flushBufferedDelta = (): void => {
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer)
+        flushTimer = undefined
+      }
       if (rafId !== null) {
         cancelAnimationFrame(rafId)
         rafId = null
@@ -19,13 +108,18 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
     }
 
     const unsubLlm = window.copilotApi.onLlmStreamEvent((ev) => {
+      if (ev.requestId !== useAppStore.getState().activeRequestId) return
       if (ev.type === 'delta' && ev.text) {
         if (bufferedReqId && bufferedReqId !== ev.requestId) {
-          bufferedText = ''
+          flushBufferedDelta()
         }
         bufferedReqId = ev.requestId
         bufferedText += ev.text
-        if (rafId === null) {
+        if (rafId === null && flushTimer === undefined) {
+          // Coalesce fragmented Markdown, but don't let Chromium suspend the
+          // first sentence behind a delayed frame on a covered overlay.
+          const opening = useAppStore.getState().currentAnswer.length < 96
+          flushTimer = setTimeout(flushBufferedDelta, opening ? 8 : 75)
           rafId = requestAnimationFrame(flushBufferedDelta)
         }
         return
@@ -36,54 +130,7 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
         bufferedReqId = null
       }
       useAppStore.getState().handleLlmStreamEvent(ev)
-    })
-
-    const unsubLiveStt = window.copilotApi.onLiveSttEvent((ev) => {
-      const store = useAppStore.getState()
-      if (ev.fallbackToBatchProvider) {
-        store.setInterim('interviewer', '')
-        store.setInterim('user', '')
-        store.setRuntimeSttProvider(ev.fallbackToBatchProvider)
-        store.setActiveSttTarget(ev.fallbackToBatchProvider, null)
-        if (ev.fallbackNotice) {
-          store.setStatusNotice({ type: 'info', text: ev.fallbackNotice })
-        }
-        return
-      }
-      if (ev.fallbackNotice) {
-        store.setStatusNotice({ type: 'info', text: ev.fallbackNotice })
-      }
-      if (ev.error) {
-        store.setInterim(ev.speaker, '')
-        store.setStatusNotice({ type: 'error', text: ev.error })
-        return
-      }
-      store.setActiveSttTarget(ev.provider, ev.model ?? null)
-      if (!ev.isFinal) {
-        store.setInterim(ev.speaker, ev.text)
-        return
-      }
-      store.addTranscriptEntry({
-        id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        speaker: ev.speaker,
-        speakerLabel: ev.speakerLabel,
-        text: ev.text,
-        timestamp: Date.now(),
-        isFinal: true,
-        sttLatencyMs: ev.latencyMs,
-        provider: ev.model ? `${ev.provider}/${ev.model}` : ev.provider
-      })
-
-      if (ev.speaker === 'interviewer' && store.settings.audio.autoTriggerAnswer) {
-        const candidateQ = useAppStore.getState().pendingAutoQuestion || ev.text
-        void window.copilotApi.checkIsQuestion(candidateQ).then((isQ) => {
-          if (isQ && !useAppStore.getState().isStreaming) {
-            void useAppStore.getState().triggerAnswer({
-              questionOverride: candidateQ
-            })
-          }
-        })
-      }
+      if (ev.type === 'done' || ev.type === 'error') questions.onStreamEnd(ev.requestId)
     })
 
     const unsubStealth = window.copilotApi.onStealthStatusChanged((status) => {
@@ -102,6 +149,7 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
 
     const unsubSnip = window.copilotApi.onSnippedImage((payload) => {
       const store = useAppStore.getState()
+      if (store.sessionTransitioning) return
       store.addScreenshot(payload.dataUrl, 'Snip')
       void store.triggerAnswer({
         questionOverride:
@@ -116,6 +164,7 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
 
     const unsubFull = window.copilotApi.onFullScreenCaptured((cap) => {
       const store = useAppStore.getState()
+      if (store.sessionTransitioning) return
       store.addScreenshot(cap.dataUrl, 'Full Screen')
       void store.triggerAnswer({
         questionOverride:
@@ -251,9 +300,9 @@ export function useIpcEvents(toggleListening: () => Promise<void>): void {
     })
 
     return () => {
+      questions.dispose()
       flushBufferedDelta()
       unsubLlm()
-      unsubLiveStt()
       unsubStealth()
       unsubOpacity()
       unsubSnip()

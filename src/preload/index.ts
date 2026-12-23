@@ -59,11 +59,15 @@ const api = {
   getSessions: (): Promise<InterviewSession[]> => ipcRenderer.invoke('storage:get-sessions'),
   saveSession: (session: InterviewSession): Promise<InterviewSession[]> =>
     ipcRenderer.invoke('storage:save-session', session),
+  upsertSession: (session: InterviewSession): Promise<boolean> =>
+    ipcRenderer.invoke('storage:upsert-session', session),
   deleteSession: (sessionId: string): Promise<InterviewSession[]> =>
     ipcRenderer.invoke('storage:delete-session', sessionId),
   wipeAllLocalData: (
     includeKeys = false
   ): Promise<{
+    settings: AppSettings
+    customKeyStatuses: CustomApiKeyStatus[]
     docs: ContextDocument[]
     sessions: InterviewSession[]
     keyStatuses: ApiKeyStatus[]
@@ -84,10 +88,13 @@ const api = {
   cancelSnip: (): Promise<boolean> => ipcRenderer.invoke('snipper:cancel'),
 
   // Speech-to-Text
+  warmGroqConnection: (listening = true): void =>
+    ipcRenderer.send('groq:warm-connection', listening),
   transcribeAudioChunk: (req: STTTranscribeRequest): Promise<STTTranscribeResult> =>
     ipcRenderer.invoke('stt:transcribe', req),
-  startLiveSttStream: (speaker: SpeakerRole): Promise<boolean> =>
-    ipcRenderer.invoke('stt:live:start', speaker),
+  cancelSpeechPreview: (id: string): void => ipcRenderer.send('stt:cancel-preview', id),
+  startLiveSttStream: (speaker: SpeakerRole, streamId?: string): Promise<boolean> =>
+    ipcRenderer.invoke('stt:live:start', speaker, streamId),
   sendLiveSttPcm: (speaker: SpeakerRole, pcmBuffer: ArrayBuffer): void =>
     ipcRenderer.send('stt:live:chunk', { speaker, pcmBuffer }),
   endLiveSttTurn: (speaker: SpeakerRole): void =>
@@ -134,6 +141,8 @@ const api = {
     ipcRenderer.invoke('llm:test-custom-api', { profile, apiKeyOverride }),
   startLlmStream: (req: LLMStreamRequest): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('llm:stream-start', req),
+  prepareSpokenAnswer: (req: LLMStreamRequest): Promise<void> =>
+    ipcRenderer.invoke('llm:prepare-spoken', req),
   abortLlmStream: (requestId?: string): Promise<boolean> =>
     ipcRenderer.invoke('llm:stream-abort', requestId),
   checkIsQuestion: (utterance: string): Promise<boolean> =>

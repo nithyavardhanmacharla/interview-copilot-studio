@@ -710,13 +710,10 @@ export class LanCompanionServer {
     return this.running && this.clients.size > 0
   }
 
-  broadcastSnapshot(snapshot: CompanionSnapshot): void {
+  broadcastSnapshot(snapshot: CompanionSnapshot, keepTranscript = false): void {
     const mergedSnapshot: CompanionSnapshot = {
       ...snapshot,
-      transcript:
-        snapshot.transcript.length > 0
-          ? snapshot.transcript
-          : this.latestSnapshot.transcript
+      transcript: keepTranscript ? this.latestSnapshot.transcript : snapshot.transcript
     }
     this.latestSnapshot = mergedSnapshot
     if (!this.running || this.clients.size === 0) return

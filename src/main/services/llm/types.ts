@@ -15,6 +15,7 @@ export interface LLMStreamParams {
   model: string
   apiKey?: string
   baseUrl?: string
+  offline?: boolean
   customProfile?: CustomApiProfile
   systemPrompt: string
   messages: ChatTurn[]

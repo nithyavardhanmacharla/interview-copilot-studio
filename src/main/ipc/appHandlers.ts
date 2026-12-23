@@ -1,4 +1,5 @@
 import { app, ipcMain } from 'electron'
+import { requireLoopback } from '../../shared/offline'
 import type { OfflineReadinessResult, UpdateCheckResult } from '../../shared/types'
 import { fetchOllamaTags } from '../services/llm/ollama'
 import type { LocalDataStore } from './storageHandlers'
@@ -22,6 +23,9 @@ function compareSemver(a: string, b: string): number {
 export function registerAppHandlers(store: LocalDataStore): void {
   ipcMain.handle('app:check-updates', async (): Promise<UpdateCheckResult> => {
     const currentVersion = app.getVersion() || '1.0.0'
+    if (store.getSettings().llm.offline) {
+      return { currentVersion, updateAvailable: false, error: 'Leave Offline mode to check for updates.' }
+    }
     try {
       const resp = await fetch(GITHUB_RELEASE_API, {
         headers: {
@@ -72,9 +76,9 @@ export function registerAppHandlers(store: LocalDataStore): void {
       const whisperUrl =
         settings.stt.localWhisperUrl || 'http://localhost:8000/v1/audio/transcriptions'
 
-      const ollamaCheck = await (async () => {
+      const ollamaCheck = (async () => {
         try {
-          const models = await fetchOllamaTags(ollamaBaseUrl, 1500)
+          const models = await fetchOllamaTags(ollamaBaseUrl, 1500, settings.llm.offline)
           const visionModels = models.filter((m) =>
             /(vl|vision|llava|minicpm|gemma3)/i.test(m)
           )
@@ -100,16 +104,19 @@ export function registerAppHandlers(store: LocalDataStore): void {
         }
       })()
 
-      const whisperCheck = await (async () => {
+      const whisperCheck = (async () => {
         try {
+          if (settings.llm.offline) requireLoopback(whisperUrl, 'Whisper')
           const parsedUrl = new URL(whisperUrl)
           const healthUrl = `${parsedUrl.origin}/health`
           const resp = await fetch(healthUrl, {
             method: 'GET',
+            redirect: settings.llm.offline ? 'error' : 'follow',
             signal: AbortSignal.timeout(1500)
           }).catch(() =>
             fetch(parsedUrl.origin, {
               method: 'GET',
+              redirect: settings.llm.offline ? 'error' : 'follow',
               signal: AbortSignal.timeout(1500)
             })
           )
@@ -128,8 +135,8 @@ export function registerAppHandlers(store: LocalDataStore): void {
       })()
 
       return {
-        ollama: ollamaCheck,
-        localWhisper: whisperCheck
+        ollama: await ollamaCheck,
+        localWhisper: await whisperCheck
       }
     }
   )

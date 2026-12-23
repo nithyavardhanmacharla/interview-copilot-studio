@@ -45,7 +45,11 @@ export const MockPracticeView: React.FC<MockPracticeViewProps> = ({
                 finalText.replace(/[*#`]/g, '').slice(0, 600)
               )
               utter.rate = 1.04
-              window.speechSynthesis.speak(utter)
+              const offline = useAppStore.getState().settings.llm.offline
+              const voice = offline ? window.speechSynthesis.getVoices().find((v) => v.localService) : null
+              if (voice) utter.voice = voice
+              if (!offline || voice) window.speechSynthesis.speak(utter)
+              else setErrorMsg('Offline speech requires a local system voice.')
             }
           }
           return ''
@@ -60,6 +64,11 @@ export const MockPracticeView: React.FC<MockPracticeViewProps> = ({
     })
     return unsub
   }, [ttsEnabled])
+
+  useEffect(() => () => {
+    window.speechSynthesis?.cancel()
+    if (activeReqRef.current) void window.copilotApi.abortLlmStream(activeReqRef.current)
+  }, [])
 
   // Pull spoken user mic lines since the last question
   useEffect(() => {

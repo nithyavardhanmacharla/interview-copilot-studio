@@ -7,6 +7,7 @@ export const groqWhisperProvider: STTBatchProvider = {
       throw new Error('Groq API key is missing. Configure it in Settings.')
     }
     return postMultipartTranscription({
+      signal: params.signal,
       providerLabel: 'Groq Whisper',
       endpoint: 'https://api.groq.com/openai/v1/audio/transcriptions',
       apiKey: params.apiKey,

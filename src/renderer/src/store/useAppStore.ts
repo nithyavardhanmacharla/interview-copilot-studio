@@ -32,6 +32,7 @@ interface AudioLevelsState {
 }
 
 interface TelemetryState {
+  speechToAnswerMs: number | null
   sttLatencyMs: number | null
   ttftMs: number | null
   totalMs: number | null
@@ -72,10 +73,16 @@ interface AppState {
   documents: ContextDocument[]
   sessions: InterviewSession[]
   currentSessionId: string
+  sessionEpoch: number
+  sessionTransitioning: boolean
+  activeImageCount: number
+  speechEndedAt: number | null
 
   scrollTrigger: { direction: 'up' | 'down'; seq: number }
   statusNotice: { type: 'info' | 'error'; text: string } | null
   pendingAutoQuestion: string
+  answerHeld: boolean
+  toggleAnswerHold: () => void
   runtimeSttProvider: STTProviderId | null
 
   initApp: () => Promise<void>
@@ -113,6 +120,7 @@ interface AppState {
   clearScreenshots: () => void
 
   triggerAnswer: (options?: {
+    speechEndedAt?: number
     questionOverride?: string
     imagesOverride?: string[]
     refineAction?: RefineAction
@@ -129,7 +137,34 @@ interface AppState {
   loadSession: (sessionId: string) => void
   updateSessionDebrief: (sessionId: string, debriefMarkdown: string) => Promise<void>
   deleteSession: (sessionId: string) => Promise<void>
-  wipeAllLocalData: (includeKeys?: boolean) => Promise<void>
+  wipeAllLocalData: (includeKeys?: boolean) => Promise<boolean>
+}
+
+export function formatTranscriptContext(
+  transcript: Pick<TranscriptEntry, 'text' | 'speaker' | 'speakerLabel'>[]
+): string {
+  const recentSlice = transcript.slice(-16)
+  const olderSlice = transcript.slice(-216, -16)
+  const olderOutline =
+    olderSlice.length > 0
+      ? `[Earlier Conversation Outline]:\n${olderSlice
+          .map((t) => {
+            const who = t.speakerLabel || (t.speaker === 'interviewer' ? 'Interviewer' : 'You')
+            return `- ${who}: ${t.text.slice(0, 140)}`
+          })
+          .join('\n')
+          .slice(-1400)}\n\n[Recent Turns]:\n`
+      : ''
+
+  return (
+    olderOutline +
+    recentSlice
+      .map((t) => {
+        const who = t.speakerLabel || (t.speaker === 'interviewer' ? 'Interviewer' : 'You')
+        return `[${who}]: ${t.text}`
+      })
+      .join('\n')
+  )
 }
 
 function createEmptySession(mode: InterviewMode): InterviewSession {
@@ -162,6 +197,60 @@ function resetKeyTelemetryState(
   }
 }
 
+// Detach from the old request synchronously. A delta, STT result or completion
+// may already be queued in the renderer when the abort reaches the main process.
+function resetSession(transitioning = false, session?: InterviewSession): void {
+  const state = useAppStore.getState()
+  const latest = session?.qaItems.at(-1)
+  const mode = session?.mode ?? state.mode
+  useAppStore.setState({
+    sessionEpoch: state.sessionEpoch + 1,
+    sessionTransitioning: transitioning,
+    currentSessionId: session?.id ?? createEmptySession(mode).id,
+    mode,
+    transcript: session?.transcript ?? [],
+    interviewerInterim: '',
+    userInterim: '',
+    currentQuestion: latest?.question ?? '',
+    currentAnswer: latest?.answerMarkdown ?? '',
+    answerHeld: false,
+    pendingAutoQuestion: '',
+    isStreaming: false,
+    activeRequestId: null,
+    activeImageCount: 0,
+    streamingStatusText: null,
+    screenshotQueue: [],
+    statusNotice: null,
+    speechEndedAt: null,
+    telemetry: { ...state.telemetry, ragSources: [], ttftMs: null, totalMs: null, sttLatencyMs: null, speechToAnswerMs: null }
+  })
+  void window.copilotApi.abortLlmStream().catch(() => {})
+  window.copilotApi.broadcastCompanionSnapshot({
+    mode, question: '', answerMarkdown: '', isStreaming: false, transcript: []
+  })
+}
+
+// Update locally before the next utterance. Returning the full history over IPC
+// on every utterance both wastes time and can restore stale snapshots.
+async function persistSession(session: InterviewSession): Promise<void> {
+  const state = useAppStore.getState()
+  if (state.settings.overlay.incognitoMode || state.sessionTransitioning) return
+  const sessions = state.sessions.slice()
+  const index = sessions.findIndex((s) => s.id === session.id)
+  if (index < 0) sessions.unshift(session)
+  else sessions[index] = session
+  useAppStore.setState({ sessions: sessions.slice(0, 100) })
+  try {
+    if (!await window.copilotApi.upsertSession(session)) throw new Error('History saving is paused.')
+  } catch (err) {
+    if (state.sessionEpoch === useAppStore.getState().sessionEpoch) {
+      state.setStatusNotice({ type: 'error', text: 'Session save failed. ' + String(err) })
+    }
+  }
+}
+
+let settingsRevision = 0
+
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   settings: DEFAULT_SETTINGS,
@@ -188,10 +277,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   currentQuestion: '',
   currentAnswer: '',
+  answerHeld: false,
+  toggleAnswerHold: () => set(s => ({ answerHeld: !s.answerHeld })),
   isStreaming: false,
   activeRequestId: null,
   streamingStatusText: null,
+  speechEndedAt: null,
   telemetry: {
+    speechToAnswerMs: null,
     sttLatencyMs: null,
     ttftMs: null,
     totalMs: null,
@@ -205,6 +298,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   screenshotQueue: [],
   documents: [],
   sessions: [],
+  sessionEpoch: 0,
+  sessionTransitioning: false,
+  activeImageCount: 0,
   currentSessionId: createEmptySession('technical').id,
 
   scrollTrigger: { direction: 'down', seq: 0 },
@@ -236,6 +332,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const initialSession = createEmptySession('technical')
     set({
       initialized: true,
+      ...(keyStatuses[0]?.encryptionAvailable === false ? {
+        statusNotice: { type: 'error' as const, text: 'Vault unavailable. Changes stay in memory until you quit. Restore OS key access and restart.' }
+      } : {}),
       settings,
       keyStatuses,
       customKeyStatuses,
@@ -251,6 +350,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setActiveTab: (tab) =>
     set((s) => ({
       activeTab: tab,
+      ...((tab === 'mock') !== (s.activeTab === 'mock') ? { pendingAutoQuestion: '' } : {}),
       focusMode: tab === 'live' ? s.focusMode : false
     })),
   setMode: (mode) => set({ mode }),
@@ -276,14 +376,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   addTranscriptEntry: (entry) => {
     const state = get()
+    if (state.sessionTransitioning) return
     const nextTranscript = [...state.transcript, entry]
     const nextTelemetry =
       typeof entry.sttLatencyMs === 'number'
         ? { ...state.telemetry, sttLatencyMs: entry.sttLatencyMs }
         : state.telemetry
 
+    const { captureSystemAudio, captureMicrophone } = state.settings.audio
+    const questionSource = captureSystemAudio ? 'interviewer' : captureMicrophone ? 'user' : null
     const nextPendingQuestion =
-      entry.speaker === 'interviewer'
+      entry.speaker === questionSource && state.activeTab !== 'mock'
         ? [state.pendingAutoQuestion, entry.text].filter(Boolean).join(' ').slice(-1200)
         : state.pendingAutoQuestion
 
@@ -311,18 +414,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           transcript: nextTranscript
         }
 
-    if (!state.settings.overlay.incognitoMode) {
-      void window.copilotApi.saveSession(updatedSession).then((sessions) => {
-        set({ sessions })
-      })
-    }
+    void persistSession(updatedSession)
 
     window.copilotApi.broadcastCompanionSnapshot({
       mode: state.mode,
       question: state.currentQuestion,
       answerMarkdown: state.currentAnswer,
       isStreaming: state.isStreaming,
-      transcript: nextTranscript,
+      transcript: nextTranscript.slice(-12),
       ttftMs: state.telemetry.ttftMs ?? undefined,
       sttLatencyMs: nextTelemetry.sttLatencyMs ?? undefined
     })
@@ -341,12 +440,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     })
     set({ transcript: nextTranscript })
+    const session = state.sessions.find((s) => s.id === state.currentSessionId)
+    if (session) void persistSession({ ...session, transcript: nextTranscript, updatedAt: Date.now() })
     window.copilotApi.broadcastCompanionSnapshot({
       mode: state.mode,
       question: state.currentQuestion,
       answerMarkdown: state.currentAnswer,
       isStreaming: state.isStreaming,
-      transcript: nextTranscript,
+      transcript: nextTranscript.slice(-12),
       ttftMs: state.telemetry.ttftMs ?? undefined,
       sttLatencyMs: state.telemetry.sttLatencyMs ?? undefined
     })
@@ -370,32 +471,43 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
 
   saveSettings: async (next) => {
+    if (get().sessionTransitioning) return
+    const revision = ++settingsRevision
     const prev = get().settings
+    const boundary = prev.overlay.incognitoMode !== next.overlay.incognitoMode ||
+      Boolean(prev.llm.offline) !== Boolean(next.llm.offline)
+    if (boundary) resetSession(true)
     const llmChanged = JSON.stringify(prev.llm) !== JSON.stringify(next.llm)
     const sttChanged = JSON.stringify(prev.stt) !== JSON.stringify(next.stt)
-    const saved = await window.copilotApi.saveSettings(next)
-    const customKeyStatuses = await window.copilotApi.getCustomApiKeyStatuses()
-    set((state) => ({
-      settings: saved,
-      customKeyStatuses,
-      ...(sttChanged ? { runtimeSttProvider: null } : {}),
-      telemetry: {
-        ...state.telemetry,
-        ...(llmChanged ? { activeLlmProvider: null, activeLlmModel: null } : {}),
-        ...(sttChanged ? { activeSttProvider: null, activeSttModel: null } : {})
+    try {
+      const saved = await window.copilotApi.saveSettings(next)
+      if (revision !== settingsRevision) return
+      set((state) => ({
+        settings: saved,
+        ...(state.settings.audio.captureSystemAudio !== saved.audio.captureSystemAudio ||
+            state.settings.audio.captureMicrophone !== saved.audio.captureMicrophone
+          ? { pendingAutoQuestion: '', interviewerInterim: '', userInterim: '' } : {}),
+        ...(sttChanged ? { runtimeSttProvider: null } : {}),
+        telemetry: {
+          ...state.telemetry,
+          ...(llmChanged ? { activeLlmProvider: null, activeLlmModel: null } : {}),
+          ...(sttChanged ? { activeSttProvider: null, activeSttModel: null } : {})
+        }
+      }))
+      if (llmChanged) {
+        const customKeyStatuses = await window.copilotApi.getCustomApiKeyStatuses()
+        if (revision === settingsRevision) set({ customKeyStatuses })
       }
-    }))
+    } catch (err) {
+      if (revision === settingsRevision) get().setStatusNotice({ type: 'error', text: String(err) })
+    } finally {
+      if (boundary) set({ sessionTransitioning: false })
+    }
   },
 
   setAudioCaptureMode: async (mode) => {
     const current = get().settings
-    const next: AppSettings = {
-      ...current,
-      audio: applyAudioCaptureMode(current.audio, mode)
-    }
-    set({ settings: next })
-    const saved = await window.copilotApi.saveSettings(next)
-    set({ settings: saved })
+    await get().saveSettings({ ...current, audio: applyAudioCaptureMode(current.audio, mode) })
   },
 
   saveApiKey: async (provider, value) => {
@@ -443,7 +555,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const limit = Math.max(1, Math.min(12, state.settings.overlay.maxScreenshotQueue || 8))
       return {
         screenshotQueue: [
-          ...state.screenshotQueue.slice(-(limit - 1)),
+          ...state.screenshotQueue.slice(Math.max(0, state.screenshotQueue.length - limit + 1)),
           {
             id: `shot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             dataUrl,
@@ -463,20 +575,20 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   triggerAnswer: async (options) => {
     const state = get()
-    if (state.activeRequestId) {
-      await window.copilotApi.abortLlmStream(state.activeRequestId)
-    }
+    if (state.sessionTransitioning) return
 
-    const recentInterviewer = state.transcript
-      .filter((t) => t.speaker === 'interviewer')
-      .slice(-3)
+    const micQuestion = !state.settings.audio.captureSystemAudio && state.settings.audio.captureMicrophone &&
+      state.activeTab !== 'mock'
+    const recentQuestion = state.transcript
+      .filter((t) => t.speaker === (micQuestion ? 'user' : 'interviewer'))
+      .slice(micQuestion ? -1 : -3)
       .map((t) => t.text)
       .join(' ')
 
     const question =
       options?.questionOverride?.trim() ||
       state.pendingAutoQuestion.trim() ||
-      recentInterviewer ||
+      recentQuestion ||
       state.currentQuestion.trim() ||
       (state.screenshotQueue.length > 0 || (options?.imagesOverride?.length ?? 0) > 0
         ? 'Solve the problem / question shown in the attached screenshot(s).'
@@ -495,27 +607,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const imagesBase64 =
       options?.imagesOverride ?? state.screenshotQueue.map((s) => s.dataUrl)
 
-    const recentSlice = state.transcript.slice(-16)
-    const olderSlice = state.transcript.slice(0, -16)
-    const olderOutline =
-      olderSlice.length > 0
-        ? `[Earlier Conversation Outline]:\n${olderSlice
-            .map((t) => {
-              const who = t.speakerLabel || (t.speaker === 'interviewer' ? 'Interviewer' : 'You')
-              return `- ${who}: ${t.text.slice(0, 140)}`
-            })
-            .join('\n')
-            .slice(-1400)}\n\n[Recent Turns]:\n`
-        : ''
-
-    const transcriptContext =
-      olderOutline +
-      recentSlice
-        .map((t) => {
-          const who = t.speakerLabel || (t.speaker === 'interviewer' ? 'Interviewer' : 'You')
-          return `[${who}]: ${t.text}`
-        })
-        .join('\n')
+    const transcriptContext = formatTranscriptContext(state.transcript)
 
     const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     const effectiveMode =
@@ -530,11 +622,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       currentAnswer: '',
       isStreaming: true,
       activeRequestId: requestId,
-      streamingStatusText: 'Retrieving personal context & connecting to LLM...',
+      activeImageCount: imagesBase64.length,
+      speechEndedAt: options?.speechEndedAt ?? null,
+      streamingStatusText: 'Preparing your answer…',
       statusNotice: null,
-      pendingAutoQuestion: '',
+      answerHeld: options?.refineAction ? state.answerHeld : false,
+      pendingAutoQuestion: options?.refineAction ? state.pendingAutoQuestion : '',
       telemetry: {
         ...state.telemetry,
+        speechToAnswerMs: null,
         ttftMs: null,
         totalMs: null,
         ragSources: [],
@@ -546,6 +642,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     await window.copilotApi.startLlmStream({
       requestId,
+      ...(options?.speechEndedAt !== undefined ? { speechEndedAt: options.speechEndedAt } : {}),
       mode: effectiveMode,
       question,
       transcriptContext,
@@ -553,6 +650,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       refineAction: options?.refineAction,
       previousAnswer: options?.previousAnswer,
       overrideSystemPrompt: options?.overrideSystemPrompt
+    }).catch((err) => {
+      get().handleLlmStreamEvent({ requestId, type: 'error', error: String(err) })
     })
   },
 
@@ -589,6 +688,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         telemetry: {
           ...state.telemetry,
           ttftMs: ev.ttftMs ?? null,
+          speechToAnswerMs: state.speechEndedAt === null ? null : Math.max(0, Date.now() - state.speechEndedAt),
           ragSources: ev.ragSources ?? [],
           activeLlmProvider: ev.provider ?? state.telemetry.activeLlmProvider,
           activeLlmModel: ev.model ?? state.telemetry.activeLlmModel
@@ -629,7 +729,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ttftMs: ev.ttftMs ?? state.telemetry.ttftMs ?? undefined,
         totalMs: ev.totalMs,
         sttLatencyMs: state.telemetry.sttLatencyMs ?? undefined,
-        screenshotsCount: state.screenshotQueue.length,
+        screenshotsCount: state.activeImageCount,
         ragSources: ev.ragSources ?? state.telemetry.ragSources
       }
 
@@ -671,22 +771,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       })
 
-      if (!state.settings.overlay.incognitoMode) {
-        void window.copilotApi.saveSession(updatedSession).then((sessions) => {
-          set({ sessions })
-        })
-      }
+      void persistSession(updatedSession)
     }
   },
 
   clearActiveBuffer: async () => {
     const state = get()
-    if (state.activeRequestId) {
-      await window.copilotApi.abortLlmStream(state.activeRequestId)
-    }
+    if (state.activeRequestId) void window.copilotApi.abortLlmStream(state.activeRequestId)
+    window.copilotApi.broadcastCompanionSnapshot({
+      mode: state.mode, question: '', answerMarkdown: '', isStreaming: false, transcript: state.transcript.slice(-12)
+    })
     set({
       currentQuestion: '',
       currentAnswer: '',
+      answerHeld: false,
       pendingAutoQuestion: '',
       isStreaming: false,
       activeRequestId: null,
@@ -696,41 +794,31 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
-  clearTranscript: () =>
+  clearTranscript: () => {
+    const state = get()
+    window.copilotApi.broadcastCompanionSnapshot({
+      mode: state.mode, question: state.currentQuestion, answerMarkdown: state.currentAnswer,
+      isStreaming: state.isStreaming, transcript: []
+    })
     set({
+      sessionEpoch: state.sessionEpoch + 1,
       transcript: [],
       interviewerInterim: '',
       userInterim: '',
       pendingAutoQuestion: ''
-    }),
+    })
+  },
 
   startNewSession: () => {
-    const state = get()
-    const fresh = createEmptySession(state.mode)
-    set({
-      currentSessionId: fresh.id,
-      transcript: [],
-      currentQuestion: '',
-      currentAnswer: '',
-      pendingAutoQuestion: '',
-      screenshotQueue: [],
-      statusNotice: null
-    })
+    if (!get().sessionTransitioning) resetSession()
   },
 
   loadSession: (sessionId) => {
     const state = get()
     const found = state.sessions.find((s) => s.id === sessionId)
-    if (!found) return
-    const latestQa = found.qaItems[found.qaItems.length - 1]
-    set({
-      currentSessionId: found.id,
-      mode: found.mode,
-      transcript: found.transcript,
-      currentQuestion: latestQa?.question ?? '',
-      currentAnswer: latestQa?.answerMarkdown ?? '',
-      activeTab: 'live'
-    })
+    if (!found || state.sessionTransitioning) return
+    resetSession(false, found)
+    set({ activeTab: 'live' })
   },
 
   updateSessionDebrief: async (sessionId, debriefMarkdown) => {
@@ -742,36 +830,41 @@ export const useAppStore = create<AppState>((set, get) => ({
       debriefMarkdown,
       updatedAt: Date.now()
     }
-    const sessions = await window.copilotApi.saveSession(updated)
-    set({ sessions })
+    await persistSession(updated)
   },
 
   deleteSession: async (sessionId) => {
-    const sessions = await window.copilotApi.deleteSession(sessionId)
-    set({ sessions })
+    if (get().sessionTransitioning) return
+    if (sessionId === get().currentSessionId) resetSession()
+    set((s) => ({ sessions: s.sessions.filter((item) => item.id !== sessionId) }))
+    await window.copilotApi.deleteSession(sessionId)
   },
 
   wipeAllLocalData: async (includeKeys = false) => {
-    const res = await window.copilotApi.wipeAllLocalData(includeKeys)
-    const customKeyStatuses = await window.copilotApi.getCustomApiKeyStatuses()
-    const fresh = createEmptySession(get().mode)
-    set({
-      documents: res.docs,
-      sessions: res.sessions,
-      keyStatuses: res.keyStatuses,
-      customKeyStatuses,
-      currentSessionId: fresh.id,
-      transcript: [],
-      currentQuestion: '',
-      currentAnswer: '',
-      pendingAutoQuestion: '',
-      screenshotQueue: [],
-      statusNotice: {
-        type: 'info',
-        text: includeKeys
-          ? 'Cleared all local sessions, resume files, and API keys.'
-          : 'Cleared all local sessions and resume files (API keys kept).'
-      }
-    })
+    if (get().sessionTransitioning) return false
+    ++settingsRevision
+    resetSession(true)
+    try {
+      const res = await window.copilotApi.wipeAllLocalData(includeKeys)
+      set({
+        documents: res.docs,
+        sessions: res.sessions,
+        keyStatuses: res.keyStatuses,
+        settings: res.settings,
+        customKeyStatuses: res.customKeyStatuses,
+        statusNotice: {
+          type: 'info',
+          text: includeKeys
+            ? 'Cleared all local sessions, resume files, and API keys.'
+            : 'Cleared all local sessions and resume files (API keys kept).'
+        }
+      })
+      return true
+    } catch (err) {
+      get().setStatusNotice({ type: 'error', text: 'Could not complete wipe. ' + String(err) })
+      return false
+    } finally {
+      set({ sessionTransitioning: false })
+    }
   }
 }))

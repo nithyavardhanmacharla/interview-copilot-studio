@@ -30,7 +30,7 @@ export function tokenizeText(text: string): string[] {
 }
 
 export function buildTermFrequency(tokens: string[]): Record<string, number> {
-  const tf: Record<string, number> = {}
+  const tf: Record<string, number> = Object.create(null)
   for (const tok of tokens) {
     tf[tok] = (tf[tok] || 0) + 1
   }
